@@ -1,0 +1,27 @@
+"""Тонкий клиент Bot API: один метод call(), без лишних зависимостей."""
+
+import httpx
+
+
+class TgError(Exception):
+    def __init__(self, description: str, code: int | None = None):
+        super().__init__(description)
+        self.description = description
+        self.code = code
+
+
+class Bot:
+    def __init__(self, token: str):
+        self._base = f"https://api.telegram.org/bot{token}/"
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(50.0, connect=10.0))
+
+    async def call(self, method: str, **params):
+        payload = {k: v for k, v in params.items() if v is not None}
+        r = await self._client.post(self._base + method, json=payload)
+        data = r.json()
+        if not data.get("ok"):
+            raise TgError(data.get("description", "unknown error"), data.get("error_code"))
+        return data["result"]
+
+    async def close(self):
+        await self._client.aclose()

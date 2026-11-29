@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Карта обсуждения</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="/static/d3.min.js"></script>
+<link rel="stylesheet" href="/static/map.css">
+</head>
+<body>
+<header>
+  <div class="title" id="title">Карта обсуждения</div>
+  <div class="live" id="live" data-state="connecting"><i></i><span>подключаюсь</span></div>
+</header>
+<nav id="chips" aria-label="Темы"></nav>
+<section id="graph">
+  <svg id="svg" role="img" aria-label="Граф обсуждения"></svg>
+  <div class="legend" aria-hidden="true">
+    <span><b class="dot support"></b>за</span>
+    <span><b class="dot refute"></b>против</span>
+    <span><b class="dot qualify"></b>уточнение</span>
+    <span><b class="dot question"></b>вопрос</span>
+    <span><b class="dot answer"></b>ответ</span>
+  </div>
+  <div class="empty" id="empty" hidden>
+    <strong>Пока пусто</strong>
+    <span>Напишите в чат — сообщение появится здесь за пару секунд.</span>
+  </div>
+  <div class="error" id="error" hidden></div>
+</section>
+<section id="panel"></section>
+<div id="sheet" hidden>
+  <div class="scrim" data-close></div>
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="sheetAuthor">
+    <div class="grip" data-close></div>
+    <div class="meta"><span id="sheetAuthor"></span><span id="sheetTime"></span></div>
+    <div class="tags" id="sheetTags"></div>
+    <div class="parent" id="sheetParent" hidden></div>
+    <div class="text" id="sheetText"></div>
+    <div class="actions">
+      <button class="primary" id="sheetOpen" type="button">Перейти к сообщению и ответить</button>
+      <div class="nolink" id="sheetNoLink" hidden>В обычной группе Telegram не даёт ссылок на сообщения. Включите «Темы» в настройках группы.</div>
+    </div>
+  </div>
+</div>
+<script src="/static/map.js"></script>
+</body>
+</html>

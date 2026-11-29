@@ -1,0 +1,443 @@
+"""Сервер: вебхук Telegram, бот, онлайн-карта (мини-приложение) и ИИ-воркер."""
+
+import asyncio
+import hmac
+import json
+import logging
+import time
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import ai, auth, config, db, hub, links, placement, tg
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("noo")
+
+STATIC = Path(__file__).resolve().parent.parent / "static"
+ALLOWED_UPDATES = ["message", "edited_message", "my_chat_member"]
+
+state: dict = {"bot": None, "me": None, "queue": None}
+
+
+def make_bot():
+    return tg.Bot(config.BOT_TOKEN) if config.BOT_TOKEN else None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await db.init(config.DB_PATH)
+    state["queue"] = asyncio.Queue()
+    tasks = [asyncio.create_task(update_consumer())]
+    bot = make_bot()
+    state["bot"] = bot
+    if bot:
+        state["me"] = await bot.call("getMe")
+        await setup_bot(bot)
+        if config.PUBLIC_URL:
+            await bot.call("setWebhook", url=f"{config.PUBLIC_URL}/tg/webhook",
+                           secret_token=config.webhook_secret(), allowed_updates=ALLOWED_UPDATES)
+            log.info("вебхук: %s/tg/webhook", config.PUBLIC_URL)
+        else:
+            await bot.call("deleteWebhook")
+            tasks.append(asyncio.create_task(poll_loop(bot)))
+            log.info("PUBLIC_URL не задан — опрашиваю Telegram сам")
+    else:
+        log.warning("BOT_TOKEN не задан — бот выключен, работает только карта")
+    if config.AI_WORKER:
+        tasks.append(asyncio.create_task(ai_loop()))
+    try:
+        yield
+    finally:
+        for t in tasks:
+            t.cancel()
+        if bot:
+            await bot.close()
+        await db.close()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+async def setup_bot(bot):
+    try:
+        await bot.call("setMyCommands", scope={"type": "all_group_chats"}, commands=[
+            {"command": "topic", "description": "Открыть новую тему: /topic Название"},
+            {"command": "map", "description": "Кнопка карты обсуждения"},
+            {"command": "help", "description": "Как это работает"},
+        ])
+        await bot.call("setMyCommands", scope={"type": "all_private_chats"}, commands=[
+            {"command": "start", "description": "Подключить карту к группе"},
+        ])
+    except tg.TgError:
+        log.warning("не удалось задать команды", exc_info=True)
+
+
+# --- приём обновлений ---------------------------------------------------------
+
+@app.post("/tg/webhook")
+async def webhook(request: Request, x_telegram_bot_api_secret_token: str | None = Header(None)):
+    if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", config.webhook_secret()):
+        raise HTTPException(403)
+    # Очередь, а не задача на каждое обновление: родитель должен встать на
+    # карту раньше ответа на него, иначе связь потеряется.
+    await state["queue"].put(await request.json())
+    return {"ok": True}
+
+
+async def poll_loop(bot):
+    offset = None
+    while True:
+        try:
+            updates = await bot.call("getUpdates", offset=offset, timeout=30, allowed_updates=ALLOWED_UPDATES)
+            for u in updates:
+                offset = u["update_id"] + 1
+                await state["queue"].put(u)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.warning("getUpdates упал, повтор через 5 с", exc_info=True)
+            await asyncio.sleep(5)
+
+
+async def update_consumer():
+    while True:
+        u = await state["queue"].get()
+        try:
+            await handle_update(u)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("обновление %s не обработано", u.get("update_id"))
+
+
+async def handle_update(u: dict):
+    if "my_chat_member" in u:
+        await on_membership(u["my_chat_member"])
+        return
+    edited = "edited_message" in u
+    msg = u.get("edited_message") or u.get("message")
+    if not msg:
+        return
+    chat = msg["chat"]
+    if chat["type"] == "private":
+        await on_private(msg)
+        return
+    if chat["type"] not in ("group", "supergroup"):
+        return
+    cid = chat["id"]
+    if msg.get("migrate_to_chat_id"):
+        await db.migrate_chat(cid, msg["migrate_to_chat_id"])
+        return
+    await db.upsert_chat(chat)
+    if "forum_topic_created" in msg:
+        await add_topic(cid, msg["message_thread_id"], msg["forum_topic_created"].get("name"))
+        return
+    if "forum_topic_edited" in msg and msg["forum_topic_edited"].get("name"):
+        await add_topic(cid, msg["message_thread_id"], msg["forum_topic_edited"]["name"])
+        return
+    text = msg.get("text") or ""
+    if text.startswith("/") and not edited:
+        await on_command(msg)
+        return
+    ex = placement.extract(msg)
+    if not ex:
+        return
+    if edited:
+        await on_edit(cid, ex)
+    else:
+        await on_message(cid, bool(chat.get("is_forum")), ex)
+
+
+async def add_topic(cid: int, thread_id: int, title: str | None):
+    await db.ensure_topic(cid, thread_id, title)
+    chat = await db.get_chat(cid)
+    hub.publish(cid, {"type": "topic", "topic": topic_out(await db.get_topic(cid, thread_id), chat)})
+
+
+async def on_message(cid: int, is_forum: bool, ex: dict):
+    # lookup — асинхронный, а resolve — чистая функция; поэтому ищем заранее
+    found = await db.lookup(cid, ex["reply_to"]) if ex["reply_to"] and not is_forum else None
+    topic, parent = placement.resolve(ex, is_forum, lambda _mid: found)
+    await db.ensure_topic(cid, topic, None, "Общая тема" if is_forum else "Общий поток")
+    parent_row = await db.get_message(cid, parent) if parent else None
+    if parent and not parent_row:
+        parent = None   # ответ на сообщение, которого нет на карте
+    labels = ai.instant_labels(ex["text"], parent_row["kind"] if parent_row else None)
+    rec = {**ex, "thread_id": topic, "parent_id": parent}
+    await db.insert_message(cid, rec, labels, ai_done=not ai.enabled())
+    await db.mark_dirty(cid, topic)
+    chat = await db.get_chat(cid)
+    hub.publish(cid, {"type": "node", "node": node_out(await db.get_message(cid, ex["message_id"]), chat)})
+
+
+async def on_edit(cid: int, ex: dict):
+    row = await db.get_message(cid, ex["message_id"])
+    if not row:
+        return
+    parent_row = await db.get_message(cid, row["parent_id"]) if row["parent_id"] else None
+    labels = ai.instant_labels(ex["text"], parent_row["kind"] if parent_row else None)
+    await db.update_text(cid, ex["message_id"], ex["text"], labels, ai_done=not ai.enabled())
+    await db.mark_dirty(cid, row["thread_id"])
+    chat = await db.get_chat(cid)
+    hub.publish(cid, {"type": "node", "node": node_out(await db.get_message(cid, ex["message_id"]), chat)})
+
+
+# --- тексты бота ---------------------------------------------------------------
+
+def map_button(cid: int) -> dict:
+    me = state["me"]["username"]
+    return {"inline_keyboard": [[{"text": "Открыть карту", "url": links.app_link(me, config.APP_SHORT_NAME, cid)}]]}
+
+
+def welcome_text(chat: dict, is_admin: bool) -> str:
+    parts = ["Я строю карту этого обсуждения: какие есть позиции, где спорят и какие вопросы остались без ответа. "
+             "Карта обновляется онлайн, а из любой её точки можно перейти к сообщению и ответить."]
+    if chat.get("username"):
+        parts.append("Сообщения этого чата обрабатываются ИИ и выводятся на карту. Чат открытый, "
+                     "поэтому карту может открыть любой, у кого есть ссылка.")
+    else:
+        parts.append("Сообщения этого чата обрабатываются ИИ и выводятся на карту. Карту видят только участники группы.")
+    parts.append("/topic Название — открыть новую тему\n/map — кнопка карты")
+    if not is_admin:
+        parts.append("Чтобы видеть все сообщения, мне нужны права администратора.")
+    if chat.get("type") == "group" or not chat.get("is_forum"):
+        parts.append("Совет: включите в настройках группы «Темы». Тогда каждая тема станет отдельной веткой, "
+                     "а переход из карты к сообщению заработает для всех.")
+    return "\n\n".join(parts)
+
+
+async def send(cid: int, text: str, thread_id: int | None = None, markup: dict | None = None,
+               reply_to: int | None = None) -> dict | None:
+    try:
+        return await state["bot"].call(
+            "sendMessage", chat_id=cid, text=text, message_thread_id=thread_id, reply_markup=markup,
+            reply_parameters={"message_id": reply_to, "allow_sending_without_reply": True} if reply_to else None,
+            link_preview_options={"is_disabled": True})
+    except tg.TgError:
+        log.warning("sendMessage в %s не прошёл", cid, exc_info=True)
+        return None
+
+
+async def on_membership(upd: dict):
+    me = state["me"]
+    if not me or upd["new_chat_member"]["user"]["id"] != me["id"]:
+        return
+    chat = upd["chat"]
+    if chat["type"] not in ("group", "supergroup"):
+        return
+    old, new = upd["old_chat_member"]["status"], upd["new_chat_member"]["status"]
+    if new in ("left", "kicked"):
+        return
+    await db.upsert_chat(chat)
+    if old in ("left", "kicked"):
+        sent = await send(chat["id"], welcome_text(chat, new == "administrator"), markup=map_button(chat["id"]))
+        if sent and new == "administrator":
+            try:
+                await state["bot"].call("pinChatMessage", chat_id=chat["id"], message_id=sent["message_id"],
+                                        disable_notification=True)
+            except tg.TgError:
+                pass
+    elif new == "administrator" and old != "administrator":
+        await send(chat["id"], "Теперь я вижу все сообщения и вывожу их на карту.", markup=map_button(chat["id"]))
+
+
+async def on_private(msg: dict):
+    if not (msg.get("text") or "").startswith("/start"):
+        return
+    me = state["me"]["username"]
+    await send(msg["chat"]["id"],
+               "Добавьте меня в группу, и у обсуждения появится онлайн-карта: позиции, споры, открытые вопросы. "
+               "Из карты можно перейти к любому сообщению и ответить.",
+               markup={"inline_keyboard": [[{"text": "Добавить в группу", "url": links.add_to_group_link(me)}]]})
+
+
+async def on_command(msg: dict):
+    text = msg.get("text") or ""
+    head, _, arg = text.partition(" ")
+    name, _, mention = head[1:].partition("@")
+    if mention and mention.lower() != state["me"]["username"].lower():
+        return
+    chat = msg["chat"]
+    thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+    cmd = name.lower()
+    if cmd == "topic":
+        await cmd_topic(msg, arg.strip())
+    elif cmd in ("map", "start"):
+        await send(chat["id"], "Карта обсуждения:", thread, map_button(chat["id"]))
+    elif cmd == "help":
+        await send(chat["id"], welcome_text(chat, True), thread, map_button(chat["id"]))
+
+
+async def cmd_topic(msg: dict, title: str):
+    chat = msg["chat"]
+    cid = chat["id"]
+    if not title:
+        await send(cid, "Напишите название: /topic Как устроить первый тест", reply_to=msg["message_id"],
+                   thread_id=msg.get("message_thread_id") if msg.get("is_topic_message") else None)
+        return
+    title = title[:120]
+    if chat.get("is_forum"):
+        try:
+            t = await state["bot"].call("createForumTopic", chat_id=cid, name=title)
+        except tg.TgError as e:
+            await send(cid, f"Не получилось создать тему: {e.description}. Дайте мне право управлять темами.",
+                       reply_to=msg["message_id"])
+            return
+        tid = t["message_thread_id"]
+        await add_topic(cid, tid, title)
+        await send(cid, f"Тема «{title}» открыта. Пишите здесь — сообщения появятся на карте.", tid, map_button(cid))
+        return
+    sent = await send(cid, f"Тема: {title}\n\nЧтобы попасть в эту ветку карты, отвечайте на это сообщение "
+                           f"или на ответы к нему.", markup=map_button(cid))
+    if sent:
+        await add_topic(cid, sent["message_id"], title)
+
+
+# --- ИИ-воркер -----------------------------------------------------------------
+
+async def ai_loop():
+    while True:
+        try:
+            await ai_pass()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("проход ИИ упал")
+        await asyncio.sleep(config.AI_INTERVAL)
+
+
+async def ai_pass():
+    rows = await db.pending(40)
+    by_chat: dict[int, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_chat[r["chat_id"]].append(r)
+    for cid, batch in by_chat.items():
+        items = []
+        for r in batch:
+            p = await db.get_message(cid, r["parent_id"]) if r["parent_id"] else None
+            items.append({"id": r["message_id"], "text": r["text"], "parent": p["text"][:600] if p else None})
+        labels = await ai.classify(items)
+        chat = await db.get_chat(cid)
+        for r in batch:
+            lab = labels.get(r["message_id"])
+            if not lab:
+                continue
+            await db.set_labels(cid, r["message_id"], lab["kind"], lab["relation"], lab["summary"])
+            await db.mark_dirty(cid, r["thread_id"])
+            hub.publish(cid, {"type": "node", "node": node_out(await db.get_message(cid, r["message_id"]), chat)})
+    for t in await db.dirty_topics(config.SYNTH_GAP if ai.enabled() else 0):
+        msgs = await db.topic_messages(t["chat_id"], t["thread_id"])
+        # пока разметка не догнала, сводка была бы по сырым меткам
+        if ai.enabled() and any(not m["ai_done"] for m in msgs):
+            continue
+        synth = await ai.synthesize(t["title"], msgs)
+        await db.save_synth(t["chat_id"], t["thread_id"], synth)
+        hub.publish(t["chat_id"], {"type": "synth", "topic": t["thread_id"], "synth": synth})
+
+
+# --- карта (мини-приложение) ------------------------------------------------------
+
+def node_out(r: dict, chat: dict) -> dict:
+    return {"id": r["message_id"], "topic": r["thread_id"], "parent": r["parent_id"],
+            "author": r["author_name"], "text": r["text"], "date": r["date"], "kind": r["kind"],
+            "relation": r["relation"], "summary": r["summary"], "edited": bool(r["edited"]),
+            "link": links.message_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")),
+                                       r["thread_id"], r["message_id"])}
+
+
+def topic_out(t: dict, chat: dict) -> dict:
+    return {"id": t["thread_id"], "title": t["title"], "synth": json.loads(t["synth"]) if t["synth"] else None,
+            "link": links.topic_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")), t["thread_id"])}
+
+
+_member_cache: dict[tuple[int, int], tuple[float, bool]] = {}
+
+
+async def can_view(chat: dict, user_id: int) -> bool:
+    if chat.get("username"):
+        return True   # открытый чат читает кто угодно, карта не раскрывает больше
+    key = (chat["id"], user_id)
+    hit = _member_cache.get(key)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    try:
+        m = await state["bot"].call("getChatMember", chat_id=chat["id"], user_id=user_id)
+        ok = m["status"] in ("creator", "administrator", "member") or \
+            (m["status"] == "restricted" and m.get("is_member"))
+    except tg.TgError:
+        ok = False
+    _member_cache[key] = (time.time(), ok)
+    return ok
+
+
+async def viewer_chat(init: str, dev_chat: str | None) -> dict:
+    if config.DEV_NOAUTH and dev_chat:
+        chat = await db.get_chat(int(dev_chat))
+        if not chat:
+            raise HTTPException(404, "чат не найден")
+        return chat
+    if not state["bot"]:
+        raise HTTPException(503, "бот не настроен")
+    try:
+        d = auth.check(init, config.BOT_TOKEN)
+    except auth.AuthError as e:
+        raise HTTPException(401, str(e))
+    cid = links.decode_chat_key(d["start_param"])
+    chat = await db.get_chat(cid) if cid is not None else None
+    if not chat:
+        raise HTTPException(404, "Эта карта не найдена. Откройте её кнопкой из чата.")
+    if not await can_view(chat, d["user"]["id"]):
+        raise HTTPException(403, "Карту видят только участники группы.")
+    return chat
+
+
+@app.get("/app")
+async def app_page():
+    return FileResponse(STATIC / "map.html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/map")
+async def api_map(init: str = "", dev_chat: str | None = None,
+                  x_init_data: str | None = Header(None)):
+    chat = await viewer_chat(x_init_data or init, dev_chat)
+    topics, msgs = await db.chat_map(chat["id"])
+    return {"chat": {"title": chat["title"], "is_forum": bool(chat["is_forum"]),
+                     "public": bool(chat.get("username")), "links": links.message_link(
+                         chat["id"], chat.get("username"), False, 0, 1) is not None},
+            "topics": [topic_out(t, chat) for t in topics],
+            "nodes": [node_out(m, chat) for m in msgs]}
+
+
+@app.get("/api/stream")
+async def api_stream(request: Request, init: str = "", dev_chat: str | None = None):
+    chat = await viewer_chat(init, dev_chat)
+    cid = chat["id"]
+    q = hub.subscribe(cid)
+
+    async def gen():
+        try:
+            yield "retry: 3000\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), 15)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            hub.unsubscribe(cid, q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True, "bot": bool(state["bot"]), "ai": ai.enabled()}
