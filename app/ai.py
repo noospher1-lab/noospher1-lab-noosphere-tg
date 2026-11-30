@@ -73,7 +73,7 @@ SYSTEM_SYNTH = """Ты строишь карту обсуждения одной
  "conclusions": [{"text": "вывод", "message_ids": [id]}]}
 
 Правила:
-- positions — до 6 вариантов. Похожие мнения объединяй в один вариант.
+- positions — до 8 вариантов. Похожие мнения объединяй в один вариант.
 - Доводы — только разные по сути. Повтор того же довода другими словами — тот же довод: добавь его id в message_ids. fact=true, если довод опирается на проверяемый факт, цифру, закон или ссылку.
 - cruxes — до 4 точек, где позиции расходятся и от ответа на которые зависит исход («всё упирается в то, будет ли голосование в Совете ЕС»).
 - open_questions — только вопросы по существу темы, на которые в чате нет ответа. Уточняющие вопросы, на которые ответили, и риторические не включай.
@@ -141,7 +141,7 @@ def _clean_synth(data: dict, msgs: list[dict], polls: list[dict] | None = None) 
 
     poll_opts = {p["id"]: len(p["options"]) for p in (polls or [])}
     positions = []
-    for p in (data.get("positions") or [])[:6]:
+    for p in (data.get("positions") or [])[:8]:
         mids = ids(p.get("message_ids"))
         if p.get("title") and mids:
             pos = {"title": str(p["title"])[:160], "message_ids": mids, "people": people(mids),
