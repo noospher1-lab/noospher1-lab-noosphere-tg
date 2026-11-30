@@ -69,10 +69,12 @@ async def setup_bot(bot):
         await bot.call("setMyCommands", scope={"type": "all_group_chats"}, commands=[
             {"command": "topic", "description": "Открыть новую тему: /topic Название"},
             {"command": "map", "description": "Кнопка карты обсуждения"},
+            {"command": "privacy", "description": "Как писать безопаснее"},
             {"command": "help", "description": "Как это работает"},
         ])
         await bot.call("setMyCommands", scope={"type": "all_private_chats"}, commands=[
             {"command": "start", "description": "Подключить карту к группе"},
+            {"command": "privacy", "description": "Как писать безопаснее"},
         ])
     except tg.TgError:
         log.warning("не удалось задать команды", exc_info=True)
@@ -190,6 +192,18 @@ async def on_edit(cid: int, ex: dict):
 
 # --- тексты бота ---------------------------------------------------------------
 
+PRIVACY_TEXT = """Как писать безопаснее
+
+Telegram знает номер телефона и IP каждого участника. Наш сервер IP не записывает, но хостинг видит подключение, когда вы открываете карту.
+
+Если тема для вас опасна:
+1. Пишите с отдельного аккаунта Telegram, не связанного с вами. Например, с анонимным номером +888 с Fragment.
+2. Включите Tor на всё устройство: Orbot в режиме VPN (Android, iOS). Прокси в настройках Telegram карту не защищает: она открывается мимо него.
+3. Не пишите деталей, по которым вас можно узнать: город, работа, родственники, даты.
+
+Пока участников мало, сообщение и вход на карту можно сопоставить по времени даже через Tor."""
+
+
 def map_button(cid: int) -> dict:
     me = state["me"]["username"]
     return {"inline_keyboard": [[{"text": "Открыть карту", "url": links.app_link(me, config.APP_SHORT_NAME, cid)}]]}
@@ -203,7 +217,8 @@ def welcome_text(chat: dict, is_admin: bool) -> str:
                      "поэтому карту может открыть любой, у кого есть ссылка.")
     else:
         parts.append("Сообщения этого чата обрабатываются ИИ и выводятся на карту. Карту видят только участники группы.")
-    parts.append("/topic Название — открыть новую тему\n/map — кнопка карты")
+    parts.append("/topic Название — открыть новую тему\n/map — кнопка карты\n"
+                 "/privacy — как писать безопаснее, если тема для вас опасна")
     if not is_admin:
         parts.append("Чтобы видеть все сообщения, мне нужны права администратора.")
     if chat.get("type") == "group" or not chat.get("is_forum"):
@@ -248,7 +263,11 @@ async def on_membership(upd: dict):
 
 
 async def on_private(msg: dict):
-    if not (msg.get("text") or "").startswith("/start"):
+    text = msg.get("text") or ""
+    if text.startswith("/privacy"):
+        await send(msg["chat"]["id"], PRIVACY_TEXT)
+        return
+    if not text.startswith("/start"):
         return
     me = state["me"]["username"]
     await send(msg["chat"]["id"],
@@ -270,6 +289,8 @@ async def on_command(msg: dict):
         await cmd_topic(msg, arg.strip())
     elif cmd in ("map", "start"):
         await send(chat["id"], "Карта обсуждения:", thread, map_button(chat["id"]))
+    elif cmd == "privacy":
+        await send(chat["id"], PRIVACY_TEXT, thread)
     elif cmd == "help":
         await send(chat["id"], welcome_text(chat, True), thread, map_button(chat["id"]))
 

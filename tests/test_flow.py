@@ -119,3 +119,13 @@ def test_full_flow(client):
     edit["edited_message"] = edit.pop("message")
     hook(client, edit)
     data = wait_map(client, init, lambda d: any(n["id"] == 502 and n["edited"] for n in d["nodes"]))
+
+
+def test_privacy_command(client):
+    hook(client, msg(700, "/privacy", thread=None))
+    for _ in range(40):
+        if any(m == "sendMessage" and "Orbot" in p.get("text", "") for m, p in client.calls):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("инструкция не отправлена")
