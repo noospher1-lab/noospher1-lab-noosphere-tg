@@ -13,35 +13,32 @@
   <div class="title" id="title">Карта обсуждения</div>
   <div class="live" id="live" data-state="connecting"><i></i><span>подключаюсь</span></div>
 </header>
-<nav id="chips" aria-label="Темы"></nav>
-<section id="graph">
-  <svg id="svg" role="img" aria-label="Граф обсуждения"></svg>
-  <div class="legend" aria-hidden="true">
-    <span><b class="dot support"></b>за</span>
-    <span><b class="dot refute"></b>против</span>
-    <span><b class="dot qualify"></b>уточнение</span>
-    <span><b class="dot question"></b>вопрос</span>
-    <span><b class="dot answer"></b>ответ</span>
+<div class="tabs" role="tablist">
+  <button type="button" role="tab" id="tabTree" aria-selected="true">Карта</button>
+  <button type="button" role="tab" id="tabGraph" aria-selected="false">Граф</button>
+</div>
+<main id="tree"></main>
+<section id="graphView" hidden>
+  <nav id="chips" aria-label="Темы"></nav>
+  <div id="graph">
+    <svg id="svg" role="img" aria-label="Граф обсуждения"></svg>
+    <div class="legend" aria-hidden="true">
+      <span><b class="dot support"></b>за</span>
+      <span><b class="dot refute"></b>против</span>
+      <span><b class="dot qualify"></b>уточнение</span>
+      <span><b class="dot question"></b>вопрос</span>
+      <span><b class="dot answer"></b>ответ</span>
+    </div>
+    <div class="empty" id="graphEmpty" hidden><strong>Пока пусто</strong><span>Сообщения по существу появятся здесь за пару секунд.</span></div>
   </div>
-  <div class="empty" id="empty" hidden>
-    <strong>Пока пусто</strong>
-    <span>Напишите в чат — сообщение появится здесь за пару секунд.</span>
-  </div>
-  <div class="error" id="error" hidden></div>
 </section>
-<section id="panel"></section>
+<div class="error" id="error" hidden></div>
 <div id="sheet" hidden>
   <div class="scrim" data-close></div>
-  <div class="card" role="dialog" aria-modal="true" aria-labelledby="sheetAuthor">
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
     <div class="grip" data-close></div>
-    <div class="meta"><span id="sheetAuthor"></span><span id="sheetTime"></span></div>
-    <div class="tags" id="sheetTags"></div>
-    <div class="parent" id="sheetParent" hidden></div>
-    <div class="text" id="sheetText"></div>
-    <div class="actions">
-      <button class="primary" id="sheetOpen" type="button">Перейти к сообщению и ответить</button>
-      <div class="nolink" id="sheetNoLink" hidden>В обычной группе Telegram не даёт ссылок на сообщения. Включите «Темы» в настройках группы.</div>
-    </div>
+    <div class="sheet-title" id="sheetTitle"></div>
+    <div id="sheetBody"></div>
   </div>
 </div>
 <script src="/static/map.js"></script>

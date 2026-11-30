@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS messages (
     edited      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS polls (
+    poll_id    TEXT PRIMARY KEY,
+    chat_id    INTEGER NOT NULL,
+    thread_id  INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    question   TEXT NOT NULL,
+    options    TEXT NOT NULL,         -- JSON [{text, votes}]
+    total      INTEGER NOT NULL DEFAULT 0,
+    closed     INTEGER NOT NULL DEFAULT 0,
+    tracked    INTEGER NOT NULL DEFAULT 1, -- 0: опрос создал человек, счёт боту не виден
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS polls_chat ON polls (chat_id);
 CREATE INDEX IF NOT EXISTS messages_pending ON messages (ai_done) WHERE ai_done = 0;
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat_id, thread_id);
 """
@@ -103,7 +116,7 @@ async def get_chat(chat_id: int) -> dict | None:
 async def migrate_chat(old: int, new: int):
     """Обычная группа стала супергруппой: у неё новый id, а сообщения те же."""
     c = _c()
-    for table, col in (("topics", "chat_id"), ("messages", "chat_id")):
+    for table, col in (("topics", "chat_id"), ("messages", "chat_id"), ("polls", "chat_id")):
         await c.execute(f"UPDATE OR IGNORE {table} SET {col} = ? WHERE {col} = ?", (new, old))
     await c.execute("DELETE FROM chats WHERE id = ?", (old,))
     await c.commit()
@@ -211,3 +224,36 @@ async def chat_map(chat_id: int, limit: int = 2000) -> tuple[list[dict], list[di
         "SELECT * FROM (SELECT * FROM messages WHERE chat_id = ? ORDER BY date DESC LIMIT ?) ORDER BY date",
         (chat_id, limit))
     return topics, [dict(r) for r in await cur.fetchall()]
+
+
+# --- опросы -----------------------------------------------------------------
+
+async def insert_poll(chat_id: int, thread_id: int, message_id: int, poll: dict, tracked: bool):
+    opts = [{"text": o.get("text", ""), "votes": o.get("voter_count", 0)} for o in poll.get("options", [])]
+    await _c().execute(
+        "INSERT OR IGNORE INTO polls (poll_id, chat_id, thread_id, message_id, question, options, total, closed, "
+        "tracked, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (poll["id"], chat_id, thread_id, message_id, poll.get("question", ""), json.dumps(opts, ensure_ascii=False),
+         poll.get("total_voter_count", 0), 1 if poll.get("is_closed") else 0, 1 if tracked else 0, _now()))
+    await _c().commit()
+
+
+async def update_poll(poll: dict) -> dict | None:
+    opts = [{"text": o.get("text", ""), "votes": o.get("voter_count", 0)} for o in poll.get("options", [])]
+    await _c().execute(
+        "UPDATE polls SET options = ?, total = ?, closed = ? WHERE poll_id = ?",
+        (json.dumps(opts, ensure_ascii=False), poll.get("total_voter_count", 0),
+         1 if poll.get("is_closed") else 0, poll["id"]))
+    await _c().commit()
+    return await get_poll(poll["id"])
+
+
+async def get_poll(poll_id: str) -> dict | None:
+    cur = await _c().execute("SELECT * FROM polls WHERE poll_id = ?", (poll_id,))
+    row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def chat_polls(chat_id: int) -> list[dict]:
+    cur = await _c().execute("SELECT * FROM polls WHERE chat_id = ? ORDER BY created_at", (chat_id,))
+    return [dict(r) for r in await cur.fetchall()]

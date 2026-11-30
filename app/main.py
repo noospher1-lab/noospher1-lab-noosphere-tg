@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
@@ -19,7 +20,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("noo")
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
-ALLOWED_UPDATES = ["message", "edited_message", "my_chat_member"]
+ALLOWED_UPDATES = ["message", "edited_message", "my_chat_member", "poll"]
 
 state: dict = {"bot": None, "me": None, "queue": None}
 
@@ -68,6 +69,7 @@ async def setup_bot(bot):
     try:
         await bot.call("setMyCommands", scope={"type": "all_group_chats"}, commands=[
             {"command": "topic", "description": "Открыть новую тему: /topic Название"},
+            {"command": "vote", "description": "Голосование: /vote Вопрос; вариант 1; вариант 2"},
             {"command": "map", "description": "Кнопка карты обсуждения"},
             {"command": "privacy", "description": "Как писать безопаснее"},
             {"command": "help", "description": "Как это работает"},
@@ -122,6 +124,9 @@ async def handle_update(u: dict):
     if "my_chat_member" in u:
         await on_membership(u["my_chat_member"])
         return
+    if "poll" in u:
+        await on_poll(u["poll"])
+        return
     edited = "edited_message" in u
     msg = u.get("edited_message") or u.get("message")
     if not msg:
@@ -142,6 +147,14 @@ async def handle_update(u: dict):
         return
     if "forum_topic_edited" in msg and msg["forum_topic_edited"].get("name"):
         await add_topic(cid, msg["message_thread_id"], msg["forum_topic_edited"]["name"])
+        return
+    if "poll" in msg and not edited:
+        # опрос, созданный человеком: на карте он будет, но счёт голосов
+        # Telegram присылает боту только по его собственным опросам
+        tid = await topic_of(cid, bool(chat.get("is_forum")), msg)
+        await db.ensure_topic(cid, tid, None, "Общая тема" if chat.get("is_forum") else "Общий поток")
+        await db.insert_poll(cid, tid, msg["message_id"], msg["poll"], tracked=False)
+        await publish_poll(cid, msg["poll"]["id"])
         return
     text = msg.get("text") or ""
     if text.startswith("/") and not edited:
@@ -173,7 +186,9 @@ async def on_message(cid: int, is_forum: bool, ex: dict):
     labels = ai.instant_labels(ex["text"], parent_row["kind"] if parent_row else None)
     rec = {**ex, "thread_id": topic, "parent_id": parent}
     await db.insert_message(cid, rec, labels, ai_done=not ai.enabled())
-    await db.mark_dirty(cid, topic)
+    # с ИИ тема пересобирается после разметки, и только если сообщение по существу
+    if not ai.enabled() and labels["kind"] in ai.SUBSTANTIVE:
+        await db.mark_dirty(cid, topic)
     chat = await db.get_chat(cid)
     hub.publish(cid, {"type": "node", "node": node_out(await db.get_message(cid, ex["message_id"]), chat)})
 
@@ -217,7 +232,9 @@ def welcome_text(chat: dict, is_admin: bool) -> str:
                      "поэтому карту может открыть любой, у кого есть ссылка.")
     else:
         parts.append("Сообщения этого чата обрабатываются ИИ и выводятся на карту. Карту видят только участники группы.")
-    parts.append("/topic Название — открыть новую тему\n/map — кнопка карты\n"
+    parts.append("/topic Название — открыть новую тему\n"
+                 "/vote Вопрос; вариант 1; вариант 2 — голосование, результаты видны на карте\n"
+                 "/map — кнопка карты\n"
                  "/privacy — как писать безопаснее, если тема для вас опасна")
     if not is_admin:
         parts.append("Чтобы видеть все сообщения, мне нужны права администратора.")
@@ -289,6 +306,8 @@ async def on_command(msg: dict):
         await cmd_topic(msg, arg.strip())
     elif cmd in ("map", "start"):
         await send(chat["id"], "Карта обсуждения:", thread, map_button(chat["id"]))
+    elif cmd == "vote":
+        await cmd_vote(msg, arg)
     elif cmd == "privacy":
         await send(chat["id"], PRIVACY_TEXT, thread)
     elif cmd == "help":
@@ -318,6 +337,49 @@ async def cmd_topic(msg: dict, title: str):
                            f"или на ответы к нему.", markup=map_button(cid))
     if sent:
         await add_topic(cid, sent["message_id"], title)
+
+
+async def topic_of(cid: int, is_forum: bool, msg: dict) -> int:
+    if is_forum:
+        return msg.get("message_thread_id") if msg.get("is_topic_message") else placement.GENERAL
+    reply = (msg.get("reply_to_message") or {}).get("message_id")
+    found = await db.lookup(cid, reply) if reply else None
+    return found[1] if found else placement.GENERAL
+
+
+async def cmd_vote(msg: dict, arg: str):
+    chat = msg["chat"]
+    cid = chat["id"]
+    thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+    parts = [x.strip() for x in re.split(r"[;\n]", arg) if x.strip()]
+    if len(parts) < 3:
+        await send(cid, "Так: /vote Продлят ли защиту после 2027?; Да; Нет; Не знаю", thread,
+                   reply_to=msg["message_id"])
+        return
+    question, options = parts[0][:300], [o[:100] for o in parts[1:11]]
+    try:
+        sent = await state["bot"].call("sendPoll", chat_id=cid, message_thread_id=thread, question=question,
+                                       options=[{"text": o} for o in options], is_anonymous=True)
+    except tg.TgError as e:
+        await send(cid, f"Не получилось создать голосование: {e.description}", thread, reply_to=msg["message_id"])
+        return
+    tid = await topic_of(cid, bool(chat.get("is_forum")), msg)
+    await db.ensure_topic(cid, tid, None, "Общая тема" if chat.get("is_forum") else "Общий поток")
+    await db.insert_poll(cid, tid, sent["message_id"], sent["poll"], tracked=True)
+    await publish_poll(cid, sent["poll"]["id"])
+
+
+async def on_poll(poll: dict):
+    row = await db.update_poll(poll)
+    if row:
+        await publish_poll(row["chat_id"], row["poll_id"])
+
+
+async def publish_poll(cid: int, poll_id: str):
+    row = await db.get_poll(poll_id)
+    chat = await db.get_chat(cid)
+    if row and chat:
+        hub.publish(cid, {"type": "poll", "poll": poll_out(row, chat)})
 
 
 # --- ИИ-воркер -----------------------------------------------------------------
@@ -350,14 +412,15 @@ async def ai_pass():
             if not lab:
                 continue
             await db.set_labels(cid, r["message_id"], lab["kind"], lab["relation"], lab["summary"])
-            await db.mark_dirty(cid, r["thread_id"])
+            if lab["kind"] in ai.SUBSTANTIVE or r["edited"]:
+                await db.mark_dirty(cid, r["thread_id"])
             hub.publish(cid, {"type": "node", "node": node_out(await db.get_message(cid, r["message_id"]), chat)})
     for t in await db.dirty_topics(config.SYNTH_GAP if ai.enabled() else 0):
         msgs = await db.topic_messages(t["chat_id"], t["thread_id"])
         # пока разметка не догнала, сводка была бы по сырым меткам
         if ai.enabled() and any(not m["ai_done"] for m in msgs):
             continue
-        synth = await ai.synthesize(t["title"], msgs)
+        synth = await ai.synthesize(t["title"], msgs, json.loads(t["synth"]) if t["synth"] else None)
         await db.save_synth(t["chat_id"], t["thread_id"], synth)
         hub.publish(t["chat_id"], {"type": "synth", "topic": t["thread_id"], "synth": synth})
 
@@ -370,6 +433,14 @@ def node_out(r: dict, chat: dict) -> dict:
             "relation": r["relation"], "summary": r["summary"], "edited": bool(r["edited"]),
             "link": links.message_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")),
                                        r["thread_id"], r["message_id"])}
+
+
+def poll_out(p: dict, chat: dict) -> dict:
+    return {"id": p["poll_id"], "topic": p["thread_id"], "question": p["question"],
+            "options": json.loads(p["options"]), "total": p["total"], "closed": bool(p["closed"]),
+            "tracked": bool(p["tracked"]),
+            "link": links.message_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")),
+                                       p["thread_id"], p["message_id"])}
 
 
 def topic_out(t: dict, chat: dict) -> dict:
@@ -432,7 +503,9 @@ async def api_map(init: str = "", dev_chat: str | None = None,
                      "public": bool(chat.get("username")), "links": links.message_link(
                          chat["id"], chat.get("username"), False, 0, 1) is not None},
             "topics": [topic_out(t, chat) for t in topics],
-            "nodes": [node_out(m, chat) for m in msgs]}
+            "polls": [poll_out(p, chat) for p in await db.chat_polls(chat["id"])],
+            # шум на карту не идёт вообще, даже в граф
+            "nodes": [node_out(m, chat) for m in msgs if m["kind"] != "noise"]}
 
 
 @app.get("/api/stream")

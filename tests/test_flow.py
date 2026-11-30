@@ -38,6 +38,9 @@ def client(tmp_path, monkeypatch):
                 return {"message_thread_id": 500, "name": p["name"]}
             if method == "sendMessage":
                 return {"message_id": 9000 + len(calls)}
+            if method == "sendPoll":
+                return {"message_id": 800, "poll": {"id": "P1", "question": p["question"], "total_voter_count": 0,
+                        "options": [{"text": o["text"], "voter_count": 0} for o in p["options"]]}}
             if method == "getChatMember":
                 return {"status": "member" if p["user_id"] == 7 else "left"}
             return True
@@ -129,3 +132,23 @@ def test_privacy_command(client):
         time.sleep(0.05)
     else:
         raise AssertionError("инструкция не отправлена")
+
+
+def test_vote_and_live_counts(client):
+    hook(client, msg(900, "/vote Продлят ли защиту?; Да; Нет", thread=500))
+    init = init_for(7)
+    wait_map(client, init, lambda d: any(p["id"] == "P1" for p in d["polls"]))
+    hook(client, {"update_id": 901, "poll": {"id": "P1", "question": "Продлят ли защиту?", "total_voter_count": 3,
+                  "is_closed": False, "options": [{"text": "Да", "voter_count": 2}, {"text": "Нет", "voter_count": 1}]}})
+    d = wait_map(client, init, lambda d: any(p["id"] == "P1" and p["total"] == 3 for p in d["polls"]))
+    p = next(p for p in d["polls"] if p["id"] == "P1")
+    assert p["topic"] == 500 and p["tracked"] and p["options"][0]["votes"] == 2
+    assert p["link"] == "https://t.me/c/1234567890/500/800"
+
+
+def test_noise_not_on_map(client):
+    topic_start = {"message_id": 500, "forum_topic_created": {"name": "x"}}
+    hook(client, msg(950, "плюс", reply=topic_start))
+    hook(client, msg(951, "Решение примут в декабре, это есть в повестке Совета.", reply=topic_start))
+    d = wait_map(client, init_for(7), lambda d: any(n["id"] == 951 for n in d["nodes"]))
+    assert not any(n["id"] == 950 for n in d["nodes"])
