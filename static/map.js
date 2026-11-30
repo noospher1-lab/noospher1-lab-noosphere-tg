@@ -167,9 +167,9 @@
           const who = btn("arg"); who.append(el("span", "grow", "Кто это высказывал"), el("span", "chev", plural(p.message_ids.length, "сообщение", "сообщения", "сообщений")));
           who.onclick = () => evidence(p.title, p.message_ids);
           body.append(who);
-          if ((p.regions && p.regions.length) || p.regions_unknown) {
+          if ((p.macros && p.macros.length) || (p.regions && p.regions.length) || p.regions_unknown) {
             const g = el("div", "args regions"); g.append(el("h4", null, "По регионам, со слов участников"));
-            for (const r of p.regions || []) {
+            for (const r of (p.macros || []).concat(p.regions || [])) {
               const row = el("div", "regrow");
               const bar = el("span", "rbars"); const f = el("i", "seg s0"); f.style.width = Math.round(100 * r.people / Math.max(p.people, 1)) + "%"; bar.append(f);
               row.append(el("span", "rname", r.region), bar, el("span", "rlead", String(r.people)));
@@ -232,7 +232,7 @@
     }
   }
 
-  const regionOpen = new Set();
+  const regionOpen = new Set(), regionDetail = new Set();
   function pollCard(p) {
     const box = el("div", "poll");
     box.append(el("span", "q", p.question));
@@ -251,7 +251,7 @@
       const row = el("div", "opt" + (p.tracked && top && o.votes === top ? " lead" : ""));
       const r2 = el("div", "row2");
       r2.append(el("span", null, o.text + (mine === i ? " · ваш голос" : "")), el("span", null, p.tracked ? pct + "%" : ""));
-      const meter = el("span", "meter"); const fill = el("i"); fill.style.width = (p.tracked ? pct : 0) + "%"; meter.append(fill);
+      const meter = el("span", "meter"); const fill = el("i", isMap && regionOpen.has(p.id) ? "seg s" + (i % 6) : null); fill.style.width = (p.tracked ? pct : 0) + "%"; meter.append(fill);
       row.append(r2, meter); box.append(row);
     });
     if (isMap && p.regions && (p.regions.length || p.regions_hidden)) {
@@ -261,7 +261,8 @@
       box.append(t);
       if (open) {
         const list = el("div", "reglist");
-        for (const r of p.regions) {
+        const detail = regionDetail.has(p.id);
+        for (const r of (detail ? p.regions : (p.macros || p.regions))) {
           const row = el("div", "regrow");
           row.append(el("span", "rname", r.region + " · " + r.total));
           const bars = el("span", "rbars");
@@ -275,7 +276,12 @@
           row.append(el("span", "rlead", p.options[lead].text + " " + Math.round(100 * r.options[lead] / r.total) + "%"));
           list.append(row);
         }
-        if (p.regions_hidden) list.append(el("p", "muted small", "Регионы, где проголосовало меньше " + regionMin + " человек, не показываем, чтобы никого не вычислить."));
+        if (p.macros && p.regions.length) {
+          const d = btn("regtoggle", detail ? "Крупными группами" : "Подробнее по областям");
+          d.onclick = () => { detail ? regionDetail.delete(p.id) : regionDetail.add(p.id); render(); };
+          list.append(d);
+        }
+        if (detail && p.regions_hidden) list.append(el("p", "muted small", "Регионы, где проголосовало меньше " + regionMin + " человек, не показываем, чтобы никого не вычислить."));
         box.append(list);
       }
     }

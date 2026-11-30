@@ -25,7 +25,7 @@ import logging
 import re
 import time
 
-from . import ai, config, db, embed
+from . import ai, config, db, embed, regions
 
 log = logging.getLogger("noo.mapper")
 
@@ -389,6 +389,11 @@ async def render(cid: int, tid: int) -> dict:
                 counts[r] = counts.get(r, 0) + 1
         pos["regions"] = [{"region": r, "people": n} for r, n in sorted(counts.items(), key=lambda x: -x[1])
                           if n >= config.REGION_MIN][:8]
+        mc: dict[str, int] = {}
+        for u in who.get(pos["title"], ()):
+            for m in regions.macros(reg.get(u, [])):
+                mc[m] = mc.get(m, 0) + 1
+        pos["macros"] = [{"region": m, "people": mc[m]} for m in regions.MACROS if mc.get(m, 0) >= config.REGION_MIN]
         pos["regions_unknown"] = unknown
     positions.sort(key=lambda p: -p["people"])
 

@@ -501,6 +501,13 @@ async def poll_full(p: dict, chat: dict) -> dict:
     out["regions"] = [{"region": r, "options": c, "total": sum(c)}
                       for r, c in sorted(by_region.items(), key=lambda x: -sum(x[1])) if sum(c) >= config.REGION_MIN]
     out["regions_hidden"] = sum(sum(c) for c in by_region.values() if sum(c) < config.REGION_MIN)
+    by_macro: dict[str, list[int]] = {}
+    for v in votes:
+        if 0 <= v["option"] < n:
+            for m in regions.macros(v["regions"]):
+                by_macro.setdefault(m, [0] * n)[v["option"]] += 1
+    out["macros"] = [{"region": m, "options": by_macro[m], "total": sum(by_macro[m])}
+                     for m in regions.MACROS if m in by_macro and sum(by_macro[m]) >= config.REGION_MIN]
     return out
 
 
