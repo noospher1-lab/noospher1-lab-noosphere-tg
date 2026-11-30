@@ -42,7 +42,7 @@ def client(tmp_path, monkeypatch):
                 return {"message_id": 800, "poll": {"id": "P1", "question": p["question"], "total_voter_count": 0,
                         "options": [{"text": o["text"], "voter_count": 0} for o in p["options"]]}}
             if method == "getChatMember":
-                return {"status": "member" if p["user_id"] == 7 else "left"}
+                return {"status": {7: "administrator", 9: "member"}.get(p["user_id"], "left")}
             return True
 
         async def close(self):
@@ -134,13 +134,58 @@ def test_privacy_command(client):
         raise AssertionError("инструкция не отправлена")
 
 
-def test_vote_in_map_needs_region_and_hides_small_regions(client):
-    hook(client, msg(900, "/vote Продлят ли защиту?; Да; Нет", thread=500))
+def until(pred, tries=60):
+    for _ in range(tries):
+        if pred():
+            return
+        time.sleep(0.05)
+    raise AssertionError("не дождались")
+
+
+def said(c, part):
+    return lambda: any(m == "sendMessage" and part in q.get("text", "") for m, q in c.calls)
+
+
+def join(c):
+    hook(c, {"update_id": 1, "my_chat_member": {
+        "chat": CHATOBJ, "from": {"id": 7}, "date": 0,
+        "old_chat_member": {"status": "left", "user": {"id": 42}},
+        "new_chat_member": {"status": "administrator", "user": {"id": 42}}}})
+    until(lambda: any(m == "sendMessage" for m, _ in c.calls))
+
+
+def map_poll(c, init, question):
+    d = wait_map(c, init, lambda d: any(p["question"] == question for p in d["polls"]))
+    return next(p for p in d["polls"] if p["question"] == question)
+
+
+def test_region_off_by_default(client):
+    hook(client, msg(900, "/vote Едем в субботу?; Да; Нет", thread=500))
     init = init_for(7)
-    d = wait_map(client, init, lambda d: any(p["source"] == "map" for p in d["polls"]))
-    p = next(p for p in d["polls"] if p["source"] == "map")
-    assert p["topic"] == 500 and p["question"] == "Продлят ли защиту?" and p["total"] == 0
-    assert any(m == "sendMessage" and "Голосование" in q.get("text", "") for m, q in client.calls)
+    p = map_poll(client, init, "Едем в субботу?")
+    assert p["region_mode"] == "off" and "regions" not in p
+    text = next(q["text"] for m, q in client.calls if m == "sendMessage" and "Голосование" in q.get("text", ""))
+    assert "регион" not in text
+    h = {"X-Init-Data": init}
+    assert client.post("/api/me/regions", json={"regions": ["Одесская обл."]}, headers=h).status_code == 200
+    assert client.post("/api/vote", json={"poll_id": p["id"], "option": 0}, headers=h).status_code == 200
+    d = client.get("/api/map", headers=h).json()
+    p = next(x for x in d["polls"] if x["id"] == p["id"])
+    assert p["total"] == 1 and "regions" not in p
+    assert d["settings"] == {"regions": "off"} and d["admin"] is True
+
+
+def test_regions_required_by_admin_command(client):
+    join(client)
+    # не админ не может
+    hook(client, msg(899, "/regions обязательно", uid=9, thread=500))
+    until(said(client, "только админы"))
+    hook(client, msg(900, "/regions обязательно", uid=7, thread=500))
+    until(said(client, "без региона голосовать нельзя"))
+    hook(client, msg(901, "/vote Продлят ли защиту?; Да; Нет", thread=500))
+    init = init_for(7)
+    p = map_poll(client, init, "Продлят ли защиту?")
+    assert p["topic"] == 500 and p["region_mode"] == "required" and p["total"] == 0
     h = {"X-Init-Data": init}
     assert client.post("/api/vote", json={"poll_id": p["id"], "option": 0}, headers=h).status_code == 428
     assert client.post("/api/me/regions", json={"regions": ["Марс"]}, headers=h).status_code == 400
@@ -154,6 +199,32 @@ def test_vote_in_map_needs_region_and_hides_small_regions(client):
     assert p["total"] == 1 and p["options"][1]["votes"] == 1
     assert p["regions"] == [] and p["regions_hidden"] == 2      # один человек — регион не показываем
     assert d["me"]["regions"] == ["Николаевская обл.", "Польша"] and d["me"]["votes"][p["id"]] == 1
+    t = next(t for t in d["topics"] if t["id"] == 500)
+    assert t["settings"] == {"regions": "required", "own_regions": "required"}
+
+    # смена режима не трогает уже начатое голосование
+    assert client.post("/api/settings", json={"topic": 500, "regions": None}, headers=h).status_code == 200
+    d = client.get("/api/map", headers=h).json()
+    assert next(x for x in d["polls"] if x["id"] == p["id"])["region_mode"] == "required"
+    assert next(t for t in d["topics"] if t["id"] == 500)["settings"]["regions"] == "off"
+
+
+def test_settings_only_admin_and_optional_mode(client):
+    join(client)
+    member = {"X-Init-Data": init_for(9)}
+    admin = {"X-Init-Data": init_for(7)}
+    assert client.post("/api/settings", json={"topic": None, "regions": "optional"}, headers=member).status_code == 403
+    assert client.post("/api/settings", json={"topic": None, "regions": "maybe"}, headers=admin).status_code == 400
+    assert client.post("/api/settings", json={"topic": None, "regions": None}, headers=admin).status_code == 400
+    assert client.post("/api/settings", json={"topic": 777, "regions": "off"}, headers=admin).status_code == 404
+    assert client.post("/api/settings", json={"topic": None, "regions": "optional"}, headers=admin).status_code == 200
+    assert client.get("/api/map", headers=member).json()["admin"] is False
+    hook(client, msg(902, "/vote Куда?; Море; Горы", thread=500))
+    p = map_poll(client, init_for(9), "Куда?")
+    assert p["region_mode"] == "optional"
+    assert client.post("/api/vote", json={"poll_id": p["id"], "option": 1}, headers=member).status_code == 200
+    p = next(x for x in client.get("/api/map", headers=member).json()["polls"] if x["id"] == p["id"])
+    assert p["total"] == 1 and p["regions_unknown"] == 1
 
 
 def test_noise_not_on_map(client):

@@ -135,6 +135,11 @@ MIGRATIONS = [
     ("topics", "consolidated_at", "INTEGER NOT NULL DEFAULT 0"),
     # telegram — обычный опрос Telegram; map — голосование в карте, с регионами
     ("polls", "source", "TEXT NOT NULL DEFAULT 'telegram'"),
+    # настройки карты (JSON): у чата — по умолчанию, у темы — свои
+    ("chats", "settings", "TEXT"),
+    ("topics", "settings", "TEXT"),
+    # режим региона на момент создания голосования; старые голосования требовали регион
+    ("polls", "region_mode", "TEXT NOT NULL DEFAULT 'required'"),
 ]
 
 
@@ -201,6 +206,18 @@ async def get_topic(chat_id: int, thread_id: int) -> dict | None:
     cur = await _c().execute("SELECT * FROM topics WHERE chat_id = ? AND thread_id = ?", (chat_id, thread_id))
     row = await cur.fetchone()
     return dict(row) if row else None
+
+
+async def set_chat_settings(chat_id: int, settings: dict):
+    await _c().execute("UPDATE chats SET settings = ? WHERE id = ?",
+                       (json.dumps(settings, ensure_ascii=False) if settings else None, chat_id))
+    await _c().commit()
+
+
+async def set_topic_settings(chat_id: int, thread_id: int, settings: dict):
+    await _c().execute("UPDATE topics SET settings = ? WHERE chat_id = ? AND thread_id = ?",
+                       (json.dumps(settings, ensure_ascii=False) if settings else None, chat_id, thread_id))
+    await _c().commit()
 
 
 async def mark_dirty(chat_id: int, thread_id: int):
@@ -476,13 +493,14 @@ async def regions_of(user_ids) -> dict[int, list[str]]:
     return out
 
 
-async def create_map_poll(chat_id: int, thread_id: int, message_id: int, question: str, options: list[str]) -> str:
+async def create_map_poll(chat_id: int, thread_id: int, message_id: int, question: str, options: list[str],
+                          region_mode: str = "off") -> str:
     poll_id = "map-" + os.urandom(6).hex()
     await _c().execute(
         "INSERT INTO polls (poll_id, chat_id, thread_id, message_id, question, options, total, closed, tracked, "
-        "created_at, source) VALUES (?,?,?,?,?,?,0,0,1,?,'map')",
+        "created_at, source, region_mode) VALUES (?,?,?,?,?,?,0,0,1,?,'map',?)",
         (poll_id, chat_id, thread_id, message_id, question,
-         json.dumps([{"text": o, "votes": 0} for o in options], ensure_ascii=False), _now()))
+         json.dumps([{"text": o, "votes": 0} for o in options], ensure_ascii=False), _now(), region_mode))
     await _c().commit()
     return poll_id
 

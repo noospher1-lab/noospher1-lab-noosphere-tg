@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, config, db, embed, hub, links, mapper, placement, regions, tg
+from . import ai, auth, config, db, embed, hub, links, mapper, placement, regions, settings, tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("noo")
@@ -236,6 +236,7 @@ def welcome_text(chat: dict, is_admin: bool) -> str:
         parts.append("Сообщения этого чата обрабатываются ИИ и выводятся на карту. Карту видят только участники группы.")
     parts.append("/topic Название — открыть новую тему\n"
                  "/vote Вопрос; вариант 1; вариант 2 — голосование, результаты видны на карте\n"
+                 "/regions — нужен ли регион в голосованиях этой темы (для админов)\n"
                  "/map — кнопка карты\n"
                  "/privacy — как писать безопаснее, если тема для вас опасна")
     if not is_admin:
@@ -312,6 +313,8 @@ async def on_command(msg: dict):
         await cmd_vote(msg, arg)
     elif cmd == "privacy":
         await send(chat["id"], PRIVACY_TEXT, thread)
+    elif cmd == "regions":
+        await cmd_regions(msg, arg.strip().lower())
     elif cmd == "help":
         await send(chat["id"], welcome_text(chat, True), thread, map_button(chat["id"]))
 
@@ -363,16 +366,99 @@ async def cmd_vote(msg: dict, arg: str):
     question, options = parts[0][:300], [o[:100] for o in parts[1:11]]
     tid = await topic_of(cid, bool(chat.get("is_forum")), msg)
     await db.ensure_topic(cid, tid, None, "Общая тема" if chat.get("is_forum") else "Общий поток")
+    mode = settings.region_mode(await db.get_chat(cid), await db.get_topic(cid, tid))
     text = "Голосование: " + question + "\n\n" + "\n".join(f"• {o}" for o in options) + \
-        "\n\nГолосуют в карте. Нужно один раз указать свой регион: в итогах будет видно, как голосуют в разных " \
-        "областях. Кто как проголосовал, не видит никто."
+        "\n\nГолосуют в карте. " + VOTE_REGION_NOTE[mode] + "Кто как проголосовал, не видит никто."
     me = state["me"]["username"]
     sent = await send(cid, text, thread, {"inline_keyboard": [[{"text": "Голосовать",
                                                                "url": links.app_link(me, config.APP_SHORT_NAME, cid, tid)}]]})
     if not sent:
         return
-    poll_id = await db.create_map_poll(cid, tid, sent["message_id"], question, options)
+    poll_id = await db.create_map_poll(cid, tid, sent["message_id"], question, options, mode)
     await publish_poll(cid, poll_id)
+
+
+VOTE_REGION_NOTE = {
+    "off": "",
+    "optional": "Можно указать свой регион, тогда в итогах будет видно, как голосуют в разных областях. ",
+    "required": "Нужно один раз указать свой регион: в итогах будет видно, как голосуют в разных областях. ",
+}
+MODE_WORDS = {"off": "off", "нет": "off", "выкл": "off", "optional": "optional", "желанию": "optional",
+              "по желанию": "optional", "required": "required", "обязательно": "required", "да": "required"}
+MODE_TEXT = {"off": "регион не спрашиваем", "optional": "регион по желанию",
+             "required": "без региона голосовать нельзя"}
+
+
+async def is_admin(chat: dict, user_id: int | None) -> bool:
+    if user_id is None:
+        return False
+    if config.DEV_NOAUTH and not state["bot"]:
+        return True   # локальная разработка без бота
+    key = (chat["id"], -user_id)
+    hit = _member_cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    try:
+        m = await state["bot"].call("getChatMember", chat_id=chat["id"], user_id=user_id)
+        ok = m["status"] in ("creator", "administrator")
+    except tg.TgError:
+        ok = False
+    _member_cache[key] = (time.time(), ok)
+    return ok
+
+
+async def apply_settings(cid: int, topic: int | None, regions_mode: str | None):
+    """topic=None — по умолчанию для чата; regions_mode=None у темы — как у чата."""
+    if topic is None:
+        chat = await db.get_chat(cid)
+        cur = settings.clean(settings.parse(chat.get("settings")))
+        if regions_mode:
+            cur["regions"] = regions_mode
+        await db.set_chat_settings(cid, cur)
+        tids = [t["thread_id"] for t in (await db.chat_map(cid))[0]]
+    else:
+        t = await db.get_topic(cid, topic)
+        cur = settings.clean(settings.parse(t.get("settings")))
+        if regions_mode:
+            cur["regions"] = regions_mode
+        else:
+            cur.pop("regions", None)
+        await db.set_topic_settings(cid, topic, cur)
+        tids = [topic]
+    for tid in tids:   # разбивку позиций по регионам пересчитываем сразу, без ИИ
+        await publish_map(cid, tid)
+    hub.publish(cid, {"type": "settings"})
+
+
+async def cmd_regions(msg: dict, arg: str):
+    chat = msg["chat"]
+    cid = chat["id"]
+    thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
+    sender = (msg.get("from") or {}).get("id")
+    anon_admin = (msg.get("sender_chat") or {}).get("id") == cid
+    if not anon_admin and not await is_admin(chat, sender):
+        await send(cid, "Менять настройки карты могут только админы группы.", thread, reply_to=msg["message_id"])
+        return
+    tid = await topic_of(cid, bool(chat.get("is_forum")), msg) if thread else None
+    mode = MODE_WORDS.get(arg)
+    if arg in ("чат", "как в чате", "inherit") and tid is not None:
+        await apply_settings(cid, tid, None)
+    elif not mode:
+        where = "в этой теме" if tid is not None else "по умолчанию для всех тем"
+        cur = settings.region_mode(await db.get_chat(cid), await db.get_topic(cid, tid) if tid is not None else None)
+        await send(cid, f"Сейчас {where}: {MODE_TEXT[cur]}.\n\n/regions нет — не спрашивать\n"
+                        "/regions по желанию\n/regions обязательно — без региона голосовать нельзя" +
+                   ("\n/regions как в чате — убрать настройку темы" if tid is not None else "") +
+                   "\n\nДействует на новые голосования. Удобнее — в карте, кнопка «Настройки».",
+                   thread, reply_to=msg["message_id"])
+        return
+    else:
+        if tid is not None:
+            await db.ensure_topic(cid, tid, None, "Общая тема" if chat.get("is_forum") else "Общий поток")
+        await apply_settings(cid, tid, mode)
+    cur = settings.region_mode(await db.get_chat(cid), await db.get_topic(cid, tid) if tid is not None else None)
+    await send(cid, ("В этой теме" if tid is not None else "Во всех темах по умолчанию") + f": {MODE_TEXT[cur]}. "
+               "Действует на новые голосования.", thread, reply_to=msg["message_id"])
 
 
 async def on_poll(poll: dict):
@@ -487,6 +573,8 @@ async def poll_full(p: dict, chat: dict) -> dict:
     if out["source"] != "map":
         return out
     votes = await db.poll_votes(p["poll_id"])
+    mode = p.get("region_mode") or "required"
+    out["region_mode"] = mode
     n = len(out["options"])
     counts = [0] * n
     by_region: dict[str, list[int]] = {}
@@ -498,6 +586,9 @@ async def poll_full(p: dict, chat: dict) -> dict:
     for o, c in zip(out["options"], counts):
         o["votes"] = c
     out["total"] = len(votes)
+    if mode == "off":
+        return out
+    out["regions_unknown"] = sum(1 for v in votes if not v["regions"])
     out["regions"] = [{"region": r, "options": c, "total": sum(c)}
                       for r, c in sorted(by_region.items(), key=lambda x: -sum(x[1])) if sum(c) >= config.REGION_MIN]
     out["regions_hidden"] = sum(sum(c) for c in by_region.values() if sum(c) < config.REGION_MIN)
@@ -512,7 +603,9 @@ async def poll_full(p: dict, chat: dict) -> dict:
 
 
 def topic_out(t: dict, chat: dict) -> dict:
+    own = settings.clean(settings.parse(t.get("settings")))
     return {"id": t["thread_id"], "title": t["title"], "synth": json.loads(t["synth"]) if t["synth"] else None,
+            "settings": {"regions": settings.region_mode(chat, t), "own_regions": own.get("regions")},
             "link": links.topic_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")), t["thread_id"])}
 
 
@@ -584,6 +677,7 @@ async def api_map(init: str = "", dev_chat: str | None = None, dev_user: int | N
             "topics": [topic_out(t, chat) for t in topics],
             "polls": [await poll_full(p, chat) for p in await db.chat_polls(chat["id"])],
             "me": me, "start_topic": start_topic, "region_list": regions.GROUPS, "region_min": config.REGION_MIN,
+            "settings": settings.effective(chat), "admin": await is_admin(chat, uid),
             # шум на карту не идёт вообще, даже в граф
             "nodes": [dict(node_out(m, chat), mine=uid is not None and m["author_id"] == uid)
                       for m in msgs if m["kind"] != "noise"]}
@@ -664,11 +758,33 @@ async def api_vote(request: Request, x_init_data: str | None = Header(None), dev
     opt = body.get("option")
     if not isinstance(opt, int) or not 0 <= opt < len(json.loads(p["options"])):
         raise HTTPException(400, "Нет такого варианта.")
-    reg = await db.get_regions(uid)
-    if not reg:
-        raise HTTPException(428, "Чтобы голосовать, укажите свой регион.")
-    await db.cast_vote(p["poll_id"], uid, opt, reg["regions"])
+    mode = p.get("region_mode") or "required"
+    reg = await db.get_regions(uid) if mode != "off" else None
+    if mode == "required" and not reg:
+        raise HTTPException(428, "Чтобы голосовать в этом голосовании, укажите свой регион.")
+    # где регион не нужен, его не пишем даже в голос
+    await db.cast_vote(p["poll_id"], uid, opt, reg["regions"] if reg else [])
     await publish_poll(chat["id"], p["poll_id"])
+    return {"ok": True}
+
+
+@app.post("/api/settings")
+async def api_settings(request: Request, x_init_data: str | None = Header(None), dev_chat: str | None = None,
+                       dev_user: int | None = None):
+    chat, uid, _ = await viewer(x_init_data or "", dev_chat, dev_user)
+    if not await is_admin(chat, uid):
+        raise HTTPException(403, "Настройки карты меняют только админы группы.")
+    body = await request.json()
+    mode = body.get("regions")
+    topic = body.get("topic")
+    if mode is not None and mode not in settings.REGION_MODES:
+        raise HTTPException(400, "Нет такого режима.")
+    if topic is None and mode is None:
+        raise HTTPException(400, "Для всего чата режим нужно выбрать.")
+    if topic is not None:
+        if not isinstance(topic, int) or not await db.get_topic(chat["id"], topic):
+            raise HTTPException(404, "Тема не найдена.")
+    await apply_settings(chat["id"], topic, mode)
     return {"ok": True}
 
 

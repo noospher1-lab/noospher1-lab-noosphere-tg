@@ -15,7 +15,11 @@
   const apiPost = (path, body) => fetch(path + (dev && !init ? "?" + authQ : ""), {
     method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, init ? { "X-Init-Data": init } : {}),
     body: JSON.stringify(body) });
-  let me = null, regionList = [], regionMin = 5;
+  let me = null, regionList = [], regionMin = 5, admin = false, chatSettings = { regions: "off" };
+  const MODES = [["off", "Не спрашивать", "Регион не нужен и не сохраняется даже с голосом."],
+    ["optional", "По желанию", "Голосовать можно без региона. Разбивка — по тем, кто указал."],
+    ["required", "Обязательно", "Без региона голосовать нельзя. Для серьёзных решений."]];
+  const modeName = (m) => (MODES.find((x) => x[0] === m) || MODES[0])[1].toLowerCase();
 
   const REL = { support: "за", refute: "против", qualify: "уточнение", answer: "ответ", question: "вопрос" };
 
@@ -170,7 +174,7 @@
           if ((p.macros && p.macros.length) || (p.regions && p.regions.length) || p.regions_unknown) {
             const g = el("div", "args regions"); g.append(el("h4", null, "По регионам, со слов участников"));
             for (const r of (p.macros || []).concat(p.regions || [])) {
-              const row = el("div", "regrow");
+              const row = el("div", "regrow pr");
               const bar = el("span", "rbars"); const f = el("i", "seg s0"); f.style.width = Math.round(100 * r.people / Math.max(p.people, 1)) + "%"; bar.append(f);
               row.append(el("span", "rname", r.region), bar, el("span", "rlead", String(r.people)));
               g.append(row);
@@ -254,7 +258,7 @@
       const meter = el("span", "meter"); const fill = el("i", isMap && regionOpen.has(p.id) ? "seg s" + (i % 6) : null); fill.style.width = (p.tracked ? pct : 0) + "%"; meter.append(fill);
       row.append(r2, meter); box.append(row);
     });
-    if (isMap && p.regions && (p.regions.length || p.regions_hidden)) {
+    if (isMap && p.region_mode !== "off" && p.regions && (p.regions.length || p.regions_hidden)) {
       const open = regionOpen.has(p.id);
       const t = btn("regtoggle", (open ? "▴ " : "▾ ") + "По регионам, со слов участников");
       t.onclick = () => { open ? regionOpen.delete(p.id) : regionOpen.add(p.id); render(); };
@@ -281,6 +285,7 @@
           d.onclick = () => { detail ? regionDetail.delete(p.id) : regionDetail.add(p.id); render(); };
           list.append(d);
         }
+        if (p.regions_unknown) list.append(el("p", "muted small", "Не указали регион: " + p.regions_unknown + "."));
         if (detail && p.regions_hidden) list.append(el("p", "muted small", "Регионы, где проголосовало меньше " + regionMin + " человек, не показываем, чтобы никого не вычислить."));
         box.append(list);
       }
@@ -293,13 +298,16 @@
     } else if (!isMap && p.link) { const a = btn(null, "Голосовать в чате"); a.onclick = () => openLink(p.link); foot.append(a); }
     else if (isMap && !me) foot.append(el("span", null, "Голосовать можно из Telegram"));
     box.append(foot);
+    if (isMap && p.region_mode === "optional" && me && !me.regions.length) {
+      const a = btn("regtoggle", "Указать регион — по желанию"); a.onclick = () => regionSheet(); box.append(a);
+    }
     return box;
   }
 
   async function vote(p, option) {
     let r;
     try { r = await apiPost("/api/vote", { poll_id: p.id, option }); } catch (e) { return; }
-    if (r.status === 428) { regionSheet("Чтобы голосовать, укажите свой регион. Это нужно один раз."); return; }
+    if (r.status === 428) { regionSheet("В этом голосовании регион обязателен. Указать его нужно один раз."); return; }
     if (!r.ok) return;
     me.votes[p.id] = option;
     render();
@@ -339,10 +347,56 @@
     body.append(save, msg);
     $("sheet").hidden = false; syncBack();
   }
+  function regionsUsed() {
+    if (chatSettings.regions !== "off") return true;
+    for (const t of topics.values()) if (t.settings && t.settings.regions !== "off") return true;
+    for (const p of polls.values()) if (p.source === "map" && p.region_mode && p.region_mode !== "off") return true;
+    return false;
+  }
   function renderMe() {
+    const g = $("setBtn"); if (g) g.hidden = !admin;
     const b = $("meBtn"); if (!b) return;
-    b.hidden = !me;
-    if (me) b.textContent = me.regions.length ? me.regions.join(", ") : "Указать регион";
+    // регион показываем только в чатах, где он где-то нужен
+    b.hidden = !me || (!regionsUsed() && !(me.regions && me.regions.length));
+    if (me) { b.textContent = me.regions.length ? me.regions.join(", ") : "Мой регион"; b.title = b.textContent; }
+  }
+
+  // ---------- настройки карты (только админы) ----------
+  function modeChoice(name, current, items, onPick) {
+    const g = el("div", "modes"); g.setAttribute("role", "radiogroup");
+    for (const [val, label, hint] of items) {
+      const b = btn("mode"); b.setAttribute("role", "radio"); b.setAttribute("aria-checked", val === current);
+      b.append(el("span", "mlabel", label)); if (hint) b.append(el("span", "mhint", hint));
+      b.onclick = () => onPick(val);
+      g.append(b);
+    }
+    return g;
+  }
+  function settingsSheet() {
+    $("sheetTitle").textContent = "Настройки карты";
+    const body = $("sheetBody"); body.textContent = "";
+    const msg = el("p", "muted small");
+    const save = async (topic, regions) => {
+      msg.textContent = "Сохраняю…";
+      const r = await apiPost("/api/settings", { topic, regions });
+      let d = {}; try { d = await r.json(); } catch (e) {}
+      if (!r.ok) { msg.textContent = d.detail || "Не получилось сохранить."; return; }
+      await refresh(); settingsSheet();
+      $("sheetBody").append(el("p", "muted small", "Сохранено. Действует на новые голосования."));
+    };
+    const t = openTopic !== null ? topics.get(openTopic) : null;
+    if (t) {
+      body.append(el("h4", "sethead", "Регион в теме «" + short(t.title, 40) + "»"));
+      const own = t.settings ? t.settings.own_regions : null;
+      body.append(modeChoice("topic", own || "inherit",
+        [["inherit", "Как во всём чате", "Сейчас: " + modeName(chatSettings.regions) + "."]].concat(MODES),
+        (v) => save(t.id, v === "inherit" ? null : v)));
+    }
+    body.append(el("h4", "sethead", t ? "По умолчанию для всех тем" : "Регион по умолчанию для всех тем"));
+    body.append(modeChoice("chat", chatSettings.regions, MODES, (v) => save(null, v)));
+    body.append(el("p", "muted small", "Уже начатые голосования сохраняют свой режим, чтобы правила не менялись посреди голосования. В чате то же самое делает команда /regions."));
+    body.append(msg);
+    $("sheet").hidden = false; syncBack();
   }
 
   // ---------- уровень 3: сообщения-основания ----------
@@ -413,6 +467,7 @@
   }
   $("tabTree").onclick = () => setView("tree");
   $("meBtn").onclick = () => regionSheet();
+  $("setBtn").onclick = () => settingsSheet();
   $("tabGraph").onclick = () => setView("graph");
 
   function render() {
@@ -521,11 +576,25 @@
     for (const t of data.topics) topics.set(t.id, t);
     for (const n of data.nodes) applyNode(n);
     for (const p of data.polls || []) polls.set(p.id, p);
-    me = data.me; regionList = data.region_list || []; regionMin = data.region_min || 5; renderMe();
+    me = data.me; regionList = data.region_list || []; regionMin = data.region_min || 5;
+    admin = !!data.admin; chatSettings = data.settings || chatSettings; renderMe();
     if (data.start_topic != null && topics.has(data.start_topic)) openTopic = data.start_topic;
     const want = qs.get("topic");
     if (want != null && topics.has(+want)) openTopic = +want;
     render(); syncBack(); stream();
+  }
+
+  // настройки поменялись: перечитать темы и голосования целиком
+  async function refresh() {
+    let r;
+    try { r = await fetch("/api/map?" + (dev ? authQ : ""), { headers: init ? { "X-Init-Data": init } : {} }); } catch (e) { return; }
+    if (!r.ok) return;
+    const data = await r.json();
+    for (const t of data.topics) topics.set(t.id, t);
+    for (const p of data.polls || []) polls.set(p.id, p);
+    chatSettings = data.settings || chatSettings; admin = !!data.admin;
+    if (data.me) me = data.me;
+    renderMe(); render();
   }
 
   function setLive(s, text) { const l = $("live"); l.dataset.state = s; l.querySelector("span").textContent = text; }
@@ -540,6 +609,7 @@
       else if (ev.type === "topic") topics.set(ev.topic.id, Object.assign(topics.get(ev.topic.id) || {}, ev.topic));
       else if (ev.type === "synth") { const t = topics.get(ev.topic); if (t) t.synth = ev.synth; }
       else if (ev.type === "poll") polls.set(ev.poll.id, ev.poll);   // без «ваш голос»: он хранится в me
+      else if (ev.type === "settings") { refresh(); return; }
       scheduleRender();
     };
   }

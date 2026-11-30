@@ -183,6 +183,7 @@ def test_positions_show_regions_only_above_threshold(env, monkeypatch):
     monkeypatch.setattr(config, "REGION_MIN", 2)
 
     async def go():
+        await db.set_topic_settings(CID, TID, {"regions": "optional"})
         for i, (uid, regs) in enumerate([(10, ["Одесская обл."]), (11, ["Одесская обл.", "Польша"]), (12, ["Львовская обл."])]):
             await db.set_regions(uid, regs)
             await put(1 + i, uid, f"довод номер {i} за прекращение огня")
@@ -193,4 +194,20 @@ def test_positions_show_regions_only_above_threshold(env, monkeypatch):
         p = (await mapper.render(CID, TID))["positions"][0]
         assert p["regions"] == [{"region": "Одесская обл.", "people": 2}]   # Львов и Польша — по одному, скрыты
         assert p["regions_unknown"] == 1
+    loop.run_until_complete(go())
+
+
+def test_no_region_breakdown_where_regions_off(env):
+    loop, calls, st = env
+
+    async def go():
+        for uid in (10, 11):
+            await db.set_regions(uid, ["Одесская обл."])
+        await put(1, 10, "довод за прекращение огня")
+        await put(2, 11, "ещё довод за прекращение огня")
+        await mapper.route_pass()
+        st["ops"] = [{"op": "add_position", "text": "Прекращение огня", "message_ids": [1, 2]}]
+        await mapper.update_pass()
+        p = (await mapper.render(CID, TID))["positions"][0]
+        assert p["people"] == 2 and "regions" not in p and "macros" not in p
     loop.run_until_complete(go())

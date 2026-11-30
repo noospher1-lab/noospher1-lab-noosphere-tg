@@ -25,7 +25,7 @@ import logging
 import re
 import time
 
-from . import ai, config, db, embed, regions
+from . import ai, config, db, embed, regions, settings
 
 log = logging.getLogger("noo.mapper")
 
@@ -370,7 +370,12 @@ async def render(cid: int, tid: int) -> dict:
         if p["poll_id"]:
             pos["poll"] = {"poll_id": p["poll_id"], "option": p["poll_option"]}
         positions.append(pos)
-    # по регионам — со слов людей и только сводно (регион меньше REGION_MIN не показываем)
+    # по регионам — со слов людей и только сводно (регион меньше REGION_MIN не показываем);
+    # в темах, где регион не спрашивают, разбивки нет вовсе
+    topic = await db.get_topic(cid, tid)
+    if settings.region_mode(await db.get_chat(cid), topic) == "off":
+        positions.sort(key=lambda p: -p["people"])
+        return await _finish(cid, tid, topic, active, mids, positions, counted)
     who = {}
     for p in (e for e in active if e["type"] == "position"):
         b_ = authors(p["id"])
@@ -396,7 +401,10 @@ async def render(cid: int, tid: int) -> dict:
         pos["macros"] = [{"region": m, "people": mc[m]} for m in regions.MACROS if mc.get(m, 0) >= config.REGION_MIN]
         pos["regions_unknown"] = unknown
     positions.sort(key=lambda p: -p["people"])
+    return await _finish(cid, tid, topic, active, mids, positions, counted)
 
+
+async def _finish(cid, tid, topic, active, mids, positions, counted) -> dict:
     def plain(type_):
         return [{"text": e["text"], "message_ids": mids(e["id"])} for e in active if e["type"] == type_ and mids(e["id"])]
 
@@ -404,7 +412,6 @@ async def render(cid: int, tid: int) -> dict:
     for e in active:
         if e["type"] == "question" and mids(e["id"]):
             questions.append({"text": e["text"], "message_id": mids(e["id"])[0]})
-    topic = await db.get_topic(cid, tid)
     return {"summary": (topic or {}).get("summary") or "", "positions": positions, "cruxes": plain("crux"),
             "open_questions": questions, "conclusions": plain("conclusion"), "source": "ai",
             "participants": len(await db.topic_authors(cid, tid)), "with_position": len(counted)}
