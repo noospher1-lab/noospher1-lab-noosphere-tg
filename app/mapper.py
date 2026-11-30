@@ -370,6 +370,26 @@ async def render(cid: int, tid: int) -> dict:
         if p["poll_id"]:
             pos["poll"] = {"poll_id": p["poll_id"], "option": p["poll_option"]}
         positions.append(pos)
+    # по регионам — со слов людей и только сводно (регион меньше REGION_MIN не показываем)
+    who = {}
+    for p in (e for e in active if e["type"] == "position"):
+        b_ = authors(p["id"])
+        for a in args_of.get(p["id"], []):
+            if a["side"] == "for":
+                b_ |= authors(a["id"])
+        who[p["text"]] = b_
+    reg = await db.regions_of(set().union(*who.values()) if who else set())
+    for pos in positions:
+        counts: dict[str, int] = {}
+        unknown = 0
+        for u in who.get(pos["title"], ()):
+            if u not in reg:
+                unknown += 1
+            for r in reg.get(u, []):
+                counts[r] = counts.get(r, 0) + 1
+        pos["regions"] = [{"region": r, "people": n} for r, n in sorted(counts.items(), key=lambda x: -x[1])
+                          if n >= config.REGION_MIN][:8]
+        pos["regions_unknown"] = unknown
     positions.sort(key=lambda p: -p["people"])
 
     def plain(type_):

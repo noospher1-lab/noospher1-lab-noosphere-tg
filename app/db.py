@@ -84,6 +84,20 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS links_element ON links (element_id);
 CREATE INDEX IF NOT EXISTS messages_pending ON messages (ai_done) WHERE ai_done = 0;
+-- Регион, который человек указал сам (общий для всех чатов), и голоса в карте
+CREATE TABLE IF NOT EXISTS user_regions (
+    user_id INTEGER PRIMARY KEY,
+    regions TEXT NOT NULL,            -- JSON, 1–2 региона
+    set_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS votes (
+    poll_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    option  INTEGER NOT NULL,
+    regions TEXT NOT NULL,            -- регионы на момент голоса: смена потом не переписывает итог
+    at      INTEGER NOT NULL,
+    PRIMARY KEY (poll_id, user_id)
+);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat_id, thread_id);
 """
 
@@ -119,6 +133,8 @@ MIGRATIONS = [
     ("topics", "summary", "TEXT"),
     ("topics", "map_at", "INTEGER NOT NULL DEFAULT 0"),
     ("topics", "consolidated_at", "INTEGER NOT NULL DEFAULT 0"),
+    # telegram — обычный опрос Telegram; map — голосование в карте, с регионами
+    ("polls", "source", "TEXT NOT NULL DEFAULT 'telegram'"),
 ]
 
 
@@ -430,3 +446,63 @@ async def messages_by_ids(chat_id: int, ids: list[int]) -> list[dict]:
     q = ",".join("?" * len(ids))
     cur = await _c().execute(f"SELECT * FROM messages WHERE chat_id = ? AND message_id IN ({q})", (chat_id, *ids))
     return [dict(r) for r in await cur.fetchall()]
+
+
+# --- регионы и голоса ------------------------------------------------------------
+
+async def get_regions(user_id: int) -> dict | None:
+    cur = await _c().execute("SELECT * FROM user_regions WHERE user_id = ?", (user_id,))
+    row = await cur.fetchone()
+    return {"regions": json.loads(row["regions"]), "set_at": row["set_at"]} if row else None
+
+
+async def set_regions(user_id: int, regions: list[str], at: int | None = None):
+    await _c().execute(
+        "INSERT INTO user_regions (user_id, regions, set_at) VALUES (?,?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET regions = excluded.regions, set_at = excluded.set_at",
+        (user_id, json.dumps(regions, ensure_ascii=False), at or _now()))
+    await _c().commit()
+
+
+async def regions_of(user_ids) -> dict[int, list[str]]:
+    ids = list(set(user_ids))
+    out = {}
+    for i in range(0, len(ids), 500):
+        part = ids[i:i + 500]
+        q = ",".join("?" * len(part))
+        cur = await _c().execute(f"SELECT user_id, regions FROM user_regions WHERE user_id IN ({q})", part)
+        for r in await cur.fetchall():
+            out[r["user_id"]] = json.loads(r["regions"])
+    return out
+
+
+async def create_map_poll(chat_id: int, thread_id: int, message_id: int, question: str, options: list[str]) -> str:
+    poll_id = "map-" + os.urandom(6).hex()
+    await _c().execute(
+        "INSERT INTO polls (poll_id, chat_id, thread_id, message_id, question, options, total, closed, tracked, "
+        "created_at, source) VALUES (?,?,?,?,?,?,0,0,1,?,'map')",
+        (poll_id, chat_id, thread_id, message_id, question,
+         json.dumps([{"text": o, "votes": 0} for o in options], ensure_ascii=False), _now()))
+    await _c().commit()
+    return poll_id
+
+
+async def cast_vote(poll_id: str, user_id: int, option: int, regions: list[str]):
+    await _c().execute(
+        "INSERT INTO votes (poll_id, user_id, option, regions, at) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(poll_id, user_id) DO UPDATE SET option = excluded.option, regions = excluded.regions, at = excluded.at",
+        (poll_id, user_id, option, json.dumps(regions, ensure_ascii=False), _now()))
+    await _c().commit()
+
+
+async def poll_votes(poll_id: str) -> list[dict]:
+    cur = await _c().execute("SELECT user_id, option, regions FROM votes WHERE poll_id = ?", (poll_id,))
+    return [{"user_id": r["user_id"], "option": r["option"], "regions": json.loads(r["regions"])}
+            for r in await cur.fetchall()]
+
+
+async def my_votes(chat_id: int, user_id: int) -> dict[str, int]:
+    cur = await _c().execute(
+        "SELECT v.poll_id, v.option FROM votes v JOIN polls p ON p.poll_id = v.poll_id "
+        "WHERE p.chat_id = ? AND v.user_id = ?", (chat_id, user_id))
+    return {r["poll_id"]: r["option"] for r in await cur.fetchall()}

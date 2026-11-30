@@ -8,7 +8,14 @@
   const qs = new URLSearchParams(location.search);
   const init = (tg && tg.initData) || "";
   const dev = qs.get("dev_chat");
-  const authQ = init ? "init=" + encodeURIComponent(init) : (dev ? "dev_chat=" + encodeURIComponent(dev) : "");
+  const devUser = qs.get("dev_user");
+  const authQ = init ? "init=" + encodeURIComponent(init)
+    : (dev ? "dev_chat=" + encodeURIComponent(dev) + (devUser ? "&dev_user=" + encodeURIComponent(devUser) : "") : "");
+  // POST-запросы: в Telegram — подпись в заголовке, в разработке — те же параметры в адресе
+  const apiPost = (path, body) => fetch(path + (dev && !init ? "?" + authQ : ""), {
+    method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, init ? { "X-Init-Data": init } : {}),
+    body: JSON.stringify(body) });
+  let me = null, regionList = [], regionMin = 5;
 
   const REL = { support: "за", refute: "против", qualify: "уточнение", answer: "ответ", question: "вопрос" };
 
@@ -160,6 +167,17 @@
           const who = btn("arg"); who.append(el("span", "grow", "Кто это высказывал"), el("span", "chev", plural(p.message_ids.length, "сообщение", "сообщения", "сообщений")));
           who.onclick = () => evidence(p.title, p.message_ids);
           body.append(who);
+          if ((p.regions && p.regions.length) || p.regions_unknown) {
+            const g = el("div", "args regions"); g.append(el("h4", null, "По регионам, со слов участников"));
+            for (const r of p.regions || []) {
+              const row = el("div", "regrow");
+              const bar = el("span", "rbars"); const f = el("i", "seg s0"); f.style.width = Math.round(100 * r.people / Math.max(p.people, 1)) + "%"; bar.append(f);
+              row.append(el("span", "rname", r.region), bar, el("span", "rlead", String(r.people)));
+              g.append(row);
+            }
+            if (p.regions_unknown) g.append(el("p", "muted small", "Не указали регион: " + p.regions_unknown + ". Регионы, где меньше " + regionMin + " человек, не показываем."));
+            body.append(g);
+          }
           box.append(body);
         }
         sec.append(box);
@@ -214,24 +232,111 @@
     }
   }
 
+  const regionOpen = new Set();
   function pollCard(p) {
     const box = el("div", "poll");
     box.append(el("span", "q", p.question));
+    const isMap = p.source === "map";
+    const mine = me && me.votes ? me.votes[p.id] : undefined;
+    const canVote = isMap && !p.closed && me && mine === undefined;
     const top = Math.max(...p.options.map((o) => o.votes), 0);
-    for (const o of p.options) {
+    p.options.forEach((o, i) => {
+      if (canVote) {
+        const b = btn("vote", o.text);
+        b.onclick = () => vote(p, i);
+        box.append(b);
+        return;
+      }
       const pct = p.total ? Math.round(100 * o.votes / p.total) : 0;
       const row = el("div", "opt" + (p.tracked && top && o.votes === top ? " lead" : ""));
-      const r2 = el("div", "row2"); r2.append(el("span", null, o.text), el("span", null, p.tracked ? pct + "%" : ""));
+      const r2 = el("div", "row2");
+      r2.append(el("span", null, o.text + (mine === i ? " · ваш голос" : "")), el("span", null, p.tracked ? pct + "%" : ""));
       const meter = el("span", "meter"); const fill = el("i"); fill.style.width = (p.tracked ? pct : 0) + "%"; meter.append(fill);
       row.append(r2, meter); box.append(row);
+    });
+    if (isMap && p.regions && (p.regions.length || p.regions_hidden)) {
+      const open = regionOpen.has(p.id);
+      const t = btn("regtoggle", (open ? "▴ " : "▾ ") + "По регионам, со слов участников");
+      t.onclick = () => { open ? regionOpen.delete(p.id) : regionOpen.add(p.id); render(); };
+      box.append(t);
+      if (open) {
+        const list = el("div", "reglist");
+        for (const r of p.regions) {
+          const row = el("div", "regrow");
+          row.append(el("span", "rname", r.region + " · " + r.total));
+          const bars = el("span", "rbars");
+          r.options.forEach((c, i) => {
+            const pct = r.total ? Math.round(100 * c / r.total) : 0;
+            const seg = el("i", "seg s" + (i % 6)); seg.style.width = pct + "%"; seg.title = p.options[i].text + " " + pct + "%";
+            bars.append(seg);
+          });
+          row.append(bars);
+          const lead = r.options.indexOf(Math.max(...r.options));
+          row.append(el("span", "rlead", p.options[lead].text + " " + Math.round(100 * r.options[lead] / r.total) + "%"));
+          list.append(row);
+        }
+        if (p.regions_hidden) list.append(el("p", "muted small", "Регионы, где проголосовало меньше " + regionMin + " человек, не показываем, чтобы никого не вычислить."));
+        box.append(list);
+      }
     }
     const foot = el("div", "foot");
-    foot.append(el("span", null, p.tracked
-      ? plural(p.total, "голос", "голоса", "голосов") + (p.closed ? " · завершено" : "")
-      : "Опрос создан не через /vote: итоги видны только в чате"));
-    if (p.link) { const a = btn(null, "Голосовать в чате"); a.onclick = () => openLink(p.link); foot.append(a); }
+    foot.append(el("span", null, !p.tracked ? "Опрос создан не через /vote: итоги видны только в чате"
+      : plural(p.total, "голос", "голоса", "голосов") + (p.closed ? " · завершено" : "")));
+    if (isMap && mine !== undefined && !p.closed) {
+      const a = btn(null, "Изменить голос"); a.onclick = () => { delete me.votes[p.id]; render(); }; foot.append(a);
+    } else if (!isMap && p.link) { const a = btn(null, "Голосовать в чате"); a.onclick = () => openLink(p.link); foot.append(a); }
+    else if (isMap && !me) foot.append(el("span", null, "Голосовать можно из Telegram"));
     box.append(foot);
     return box;
+  }
+
+  async function vote(p, option) {
+    let r;
+    try { r = await apiPost("/api/vote", { poll_id: p.id, option }); } catch (e) { return; }
+    if (r.status === 428) { regionSheet("Чтобы голосовать, укажите свой регион. Это нужно один раз."); return; }
+    if (!r.ok) return;
+    me.votes[p.id] = option;
+    render();
+  }
+
+  // ---------- мой регион ----------
+  function regionSelect(id, value, allowEmpty) {
+    const s = document.createElement("select"); s.id = id; s.className = "regsel";
+    if (allowEmpty) { const o = document.createElement("option"); o.value = ""; o.textContent = "— не указывать —"; s.append(o); }
+    for (const [group, items] of regionList) {
+      const g = document.createElement("optgroup"); g.label = group;
+      for (const it of items) { const o = document.createElement("option"); o.value = it; o.textContent = it; if (it === value) o.selected = true; g.append(o); }
+      s.append(g);
+    }
+    return s;
+  }
+  function regionSheet(lead) {
+    if (!me) return;
+    $("sheetTitle").textContent = "Мой регион";
+    const body = $("sheetBody"); body.textContent = "";
+    if (lead) body.append(el("p", null, lead));
+    body.append(el("p", "muted", "Одна или две области: например, откуда вы и где живёте сейчас. Это ваше слово, мы его не проверяем. Другие видят только сводные цифры по регионам, где больше " + regionMin + " человек. Менять можно раз в год."));
+    const a = regionSelect("reg1", me.regions[0], false), b = regionSelect("reg2", me.regions[1], true);
+    const l1 = el("label", "reglabel", "Основной регион"), l2 = el("label", "reglabel", "Второй, если есть");
+    l1.htmlFor = "reg1"; l2.htmlFor = "reg2";
+    body.append(l1, a, l2, b);
+    const locked = me.regions.length && me.next_change * 1000 > Date.now();
+    if (locked) body.append(el("p", "muted", "Следующая смена — " + new Date(me.next_change * 1000).toLocaleDateString("ru-RU") + "."));
+    const save = btn("primary", "Сохранить"); const msg = el("p", "muted");
+    save.onclick = async () => {
+      const regs = [a.value].concat(b.value && b.value !== a.value ? [b.value] : []);
+      const r = await apiPost("/api/me/regions", { regions: regs });
+      let d = {}; try { d = await r.json(); } catch (e) {}
+      if (r.ok) { me.regions = d.regions; if (!locked) me.next_change = Date.now() / 1000 + 365 * 86400; msg.textContent = "Сохранено."; render(); renderMe(); }
+      else msg.textContent = d.detail || "Не получилось сохранить.";
+    };
+    body.append(save, msg);
+    $("sheet").hidden = false; syncBack();
+  }
+  function renderMe() {
+    const b = $("meBtn"); if (!b) return;
+    b.hidden = !me;
+    if (me) b.textContent = me.regions.length ? me.regions.join(", ") : "Указать регион";
   }
 
   // ---------- уровень 3: сообщения-основания ----------
@@ -301,6 +406,7 @@
     }
   }
   $("tabTree").onclick = () => setView("tree");
+  $("meBtn").onclick = () => regionSheet();
   $("tabGraph").onclick = () => setView("graph");
 
   function render() {
@@ -409,6 +515,8 @@
     for (const t of data.topics) topics.set(t.id, t);
     for (const n of data.nodes) applyNode(n);
     for (const p of data.polls || []) polls.set(p.id, p);
+    me = data.me; regionList = data.region_list || []; regionMin = data.region_min || 5; renderMe();
+    if (data.start_topic != null && topics.has(data.start_topic)) openTopic = data.start_topic;
     const want = qs.get("topic");
     if (want != null && topics.has(+want)) openTopic = +want;
     render(); syncBack(); stream();
@@ -425,7 +533,7 @@
       if (ev.type === "node") applyNode(ev.node);
       else if (ev.type === "topic") topics.set(ev.topic.id, Object.assign(topics.get(ev.topic.id) || {}, ev.topic));
       else if (ev.type === "synth") { const t = topics.get(ev.topic); if (t) t.synth = ev.synth; }
-      else if (ev.type === "poll") polls.set(ev.poll.id, ev.poll);
+      else if (ev.type === "poll") polls.set(ev.poll.id, ev.poll);   // без «ваш голос»: он хранится в me
       scheduleRender();
     };
   }

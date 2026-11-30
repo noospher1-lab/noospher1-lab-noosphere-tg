@@ -134,16 +134,26 @@ def test_privacy_command(client):
         raise AssertionError("инструкция не отправлена")
 
 
-def test_vote_and_live_counts(client):
+def test_vote_in_map_needs_region_and_hides_small_regions(client):
     hook(client, msg(900, "/vote Продлят ли защиту?; Да; Нет", thread=500))
     init = init_for(7)
-    wait_map(client, init, lambda d: any(p["id"] == "P1" for p in d["polls"]))
-    hook(client, {"update_id": 901, "poll": {"id": "P1", "question": "Продлят ли защиту?", "total_voter_count": 3,
-                  "is_closed": False, "options": [{"text": "Да", "voter_count": 2}, {"text": "Нет", "voter_count": 1}]}})
-    d = wait_map(client, init, lambda d: any(p["id"] == "P1" and p["total"] == 3 for p in d["polls"]))
-    p = next(p for p in d["polls"] if p["id"] == "P1")
-    assert p["topic"] == 500 and p["tracked"] and p["options"][0]["votes"] == 2
-    assert p["link"] == "https://t.me/c/1234567890/500/800"
+    d = wait_map(client, init, lambda d: any(p["source"] == "map" for p in d["polls"]))
+    p = next(p for p in d["polls"] if p["source"] == "map")
+    assert p["topic"] == 500 and p["question"] == "Продлят ли защиту?" and p["total"] == 0
+    assert any(m == "sendMessage" and "Голосование" in q.get("text", "") for m, q in client.calls)
+    h = {"X-Init-Data": init}
+    assert client.post("/api/vote", json={"poll_id": p["id"], "option": 0}, headers=h).status_code == 428
+    assert client.post("/api/me/regions", json={"regions": ["Марс"]}, headers=h).status_code == 400
+    assert client.post("/api/me/regions", json={"regions": ["Николаевская обл.", "Польша"]}, headers=h).status_code == 200
+    r = client.post("/api/me/regions", json={"regions": ["Львовская обл."]}, headers=h)
+    assert r.status_code == 409 and "раз в год" in r.json()["detail"]
+    assert client.post("/api/vote", json={"poll_id": p["id"], "option": 5}, headers=h).status_code == 400
+    assert client.post("/api/vote", json={"poll_id": p["id"], "option": 1}, headers=h).status_code == 200
+    d = client.get("/api/map", headers=h).json()
+    p = next(x for x in d["polls"] if x["id"] == p["id"])
+    assert p["total"] == 1 and p["options"][1]["votes"] == 1
+    assert p["regions"] == [] and p["regions_hidden"] == 2      # один человек — регион не показываем
+    assert d["me"]["regions"] == ["Николаевская обл.", "Польша"] and d["me"]["votes"][p["id"]] == 1
 
 
 def test_noise_not_on_map(client):

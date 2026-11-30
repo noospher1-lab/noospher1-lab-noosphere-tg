@@ -176,3 +176,21 @@ def test_without_embeddings_everything_goes_to_inbox(env, monkeypatch):
         await mapper.route_pass()
         assert await state_of(2) == "inbox"     # fail-open: дороже, но карта растёт
     loop.run_until_complete(go())
+
+
+def test_positions_show_regions_only_above_threshold(env, monkeypatch):
+    loop, calls, st = env
+    monkeypatch.setattr(config, "REGION_MIN", 2)
+
+    async def go():
+        for i, (uid, regs) in enumerate([(10, ["Одесская обл."]), (11, ["Одесская обл.", "Польша"]), (12, ["Львовская обл."])]):
+            await db.set_regions(uid, regs)
+            await put(1 + i, uid, f"довод номер {i} за прекращение огня")
+        await put(4, 13, "без региона за прекращение огня")
+        await mapper.route_pass()
+        st["ops"] = [{"op": "add_position", "text": "Прекращение огня", "message_ids": [1, 2, 3, 4]}]
+        await mapper.update_pass()
+        p = (await mapper.render(CID, TID))["positions"][0]
+        assert p["regions"] == [{"region": "Одесская обл.", "people": 2}]   # Львов и Польша — по одному, скрыты
+        assert p["regions_unknown"] == 1
+    loop.run_until_complete(go())

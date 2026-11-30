@@ -116,3 +116,13 @@ def test_synth_links_poll_options():
     assert out["positions"][0]["poll"] == {"poll_id": "P", "option": 0}
     assert "poll" not in out["positions"][1] and "poll" not in out["positions"][2]
     assert out["participants"] == 2 and out["with_position"] == 2
+
+
+def test_start_param_with_topic_and_regions():
+    from app import regions
+    assert links.decode_start("g1001234567890_t500") == (-1001234567890, 500)
+    assert links.decode_start("g100123") == (-100123, None)
+    assert links.app_link("b", "map", -100123, 5).endswith("startapp=g100123_t5")
+    assert regions.clean(["Херсонская обл.", "Польша"]) == ["Херсонская обл.", "Польша"]
+    assert regions.clean(["Херсонская обл.", "Польша", "Киев"]) is None
+    assert regions.clean([]) is None and regions.clean(["Атлантида"]) is None

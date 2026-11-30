@@ -48,3 +48,7 @@ INBOX_MAX_AGE = int(_env("INBOX_MAX_AGE", "900")) # или если самое �
 UPDATE_GAP = int(_env("UPDATE_GAP", "60"))        # не чаще раза в N секунд на тему
 CONSOLIDATE_EVERY = int(_env("CONSOLIDATE_EVERY", "86400"))  # уборка карты раз в сутки
 PROMOTE_REPLIES = int(_env("PROMOTE_REPLIES", "3"))  # столько ответов — сообщение важное
+
+# --- регионы ---
+REGION_MIN = int(_env("REGION_MIN", "5"))          # регион с меньшим числом людей не показываем
+REGION_LOCK_DAYS = int(_env("REGION_LOCK_DAYS", "365"))  # менять регион не чаще раза в N дней

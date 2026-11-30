@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, config, db, embed, hub, links, mapper, placement, tg
+from . import ai, auth, config, db, embed, hub, links, mapper, placement, regions, tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("noo")
@@ -350,6 +350,8 @@ async def topic_of(cid: int, is_forum: bool, msg: dict) -> int:
 
 
 async def cmd_vote(msg: dict, arg: str):
+    """Голосование в карте, а не опрос Telegram: так голос можно разложить по регионам,
+    и при этом никто в чате не видит, кто как проголосовал."""
     chat = msg["chat"]
     cid = chat["id"]
     thread = msg.get("message_thread_id") if msg.get("is_topic_message") else None
@@ -359,17 +361,18 @@ async def cmd_vote(msg: dict, arg: str):
                    reply_to=msg["message_id"])
         return
     question, options = parts[0][:300], [o[:100] for o in parts[1:11]]
-    try:
-        sent = await state["bot"].call("sendPoll", chat_id=cid, message_thread_id=thread, question=question,
-                                       options=[{"text": o} for o in options], is_anonymous=True)
-    except tg.TgError as e:
-        await send(cid, f"Не получилось создать голосование: {e.description}", thread, reply_to=msg["message_id"])
-        return
     tid = await topic_of(cid, bool(chat.get("is_forum")), msg)
     await db.ensure_topic(cid, tid, None, "Общая тема" if chat.get("is_forum") else "Общий поток")
-    await db.insert_poll(cid, tid, sent["message_id"], sent["poll"], tracked=True)
-    await db.mark_dirty(cid, tid)   # пересобрать карту, чтобы связать опрос с вариантами
-    await publish_poll(cid, sent["poll"]["id"])
+    text = "Голосование: " + question + "\n\n" + "\n".join(f"• {o}" for o in options) + \
+        "\n\nГолосуют в карте. Нужно один раз указать свой регион: в итогах будет видно, как голосуют в разных " \
+        "областях. Кто как проголосовал, не видит никто."
+    me = state["me"]["username"]
+    sent = await send(cid, text, thread, {"inline_keyboard": [[{"text": "Голосовать",
+                                                               "url": links.app_link(me, config.APP_SHORT_NAME, cid, tid)}]]})
+    if not sent:
+        return
+    poll_id = await db.create_map_poll(cid, tid, sent["message_id"], question, options)
+    await publish_poll(cid, poll_id)
 
 
 async def on_poll(poll: dict):
@@ -382,7 +385,7 @@ async def publish_poll(cid: int, poll_id: str):
     row = await db.get_poll(poll_id)
     chat = await db.get_chat(cid)
     if row and chat:
-        hub.publish(cid, {"type": "poll", "poll": poll_out(row, chat)})
+        hub.publish(cid, {"type": "poll", "poll": await poll_full(row, chat)})
 
 
 # --- ИИ-воркер -----------------------------------------------------------------
@@ -463,6 +466,44 @@ def poll_out(p: dict, chat: dict) -> dict:
                                        p["thread_id"], p["message_id"])}
 
 
+def region_counts(people_regions: list[list[str] | None]) -> dict:
+    """Сводка по регионам: только регионы, где не меньше REGION_MIN человек, чтобы никого не вычислить."""
+    counts: dict[str, int] = {}
+    unknown = 0
+    for rs in people_regions:
+        if not rs:
+            unknown += 1
+            continue
+        for r in rs:
+            counts[r] = counts.get(r, 0) + 1
+    shown = {r: n for r, n in counts.items() if n >= config.REGION_MIN}
+    return {"shown": dict(sorted(shown.items(), key=lambda x: -x[1])),
+            "hidden": sum(n for r, n in counts.items() if r not in shown), "unknown": unknown}
+
+
+async def poll_full(p: dict, chat: dict) -> dict:
+    out = poll_out(p, chat)
+    out["source"] = p.get("source") or "telegram"
+    if out["source"] != "map":
+        return out
+    votes = await db.poll_votes(p["poll_id"])
+    n = len(out["options"])
+    counts = [0] * n
+    by_region: dict[str, list[int]] = {}
+    for v in votes:
+        if 0 <= v["option"] < n:
+            counts[v["option"]] += 1
+            for r in v["regions"]:
+                by_region.setdefault(r, [0] * n)[v["option"]] += 1
+    for o, c in zip(out["options"], counts):
+        o["votes"] = c
+    out["total"] = len(votes)
+    out["regions"] = [{"region": r, "options": c, "total": sum(c)}
+                      for r, c in sorted(by_region.items(), key=lambda x: -sum(x[1])) if sum(c) >= config.REGION_MIN]
+    out["regions_hidden"] = sum(sum(c) for c in by_region.values() if sum(c) < config.REGION_MIN)
+    return out
+
+
 def topic_out(t: dict, chat: dict) -> dict:
     return {"id": t["thread_id"], "title": t["title"], "synth": json.loads(t["synth"]) if t["synth"] else None,
             "link": links.topic_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")), t["thread_id"])}
@@ -492,26 +533,26 @@ async def viewer_chat(init: str, dev_chat: str | None) -> dict:
     return (await viewer(init, dev_chat))[0]
 
 
-async def viewer(init: str, dev_chat: str | None) -> tuple[dict, int | None]:
-    """Чат и id пользователя, который смотрит карту (в режиме разработки — без пользователя)."""
+async def viewer(init: str, dev_chat: str | None, dev_user: int | None = None) -> tuple[dict, int | None, int | None]:
+    """Чат, id пользователя и тема из кнопки. В режиме разработки пользователь — dev_user."""
     if config.DEV_NOAUTH and dev_chat:
         chat = await db.get_chat(int(dev_chat))
         if not chat:
             raise HTTPException(404, "чат не найден")
-        return chat, None
+        return chat, dev_user, None
     if not state["bot"]:
         raise HTTPException(503, "бот не настроен")
     try:
         d = auth.check(init, config.BOT_TOKEN)
     except auth.AuthError as e:
         raise HTTPException(401, str(e))
-    cid = links.decode_chat_key(d["start_param"])
+    cid, start_topic = links.decode_start(d["start_param"])
     chat = await db.get_chat(cid) if cid is not None else None
     if not chat:
         raise HTTPException(404, "Эта карта не найдена. Откройте её кнопкой из чата.")
     if not await can_view(chat, d["user"]["id"]):
         raise HTTPException(403, "Карту видят только участники группы.")
-    return chat, d["user"]["id"]
+    return chat, d["user"]["id"], start_topic
 
 
 @app.get("/app")
@@ -520,15 +561,22 @@ async def app_page():
 
 
 @app.get("/api/map")
-async def api_map(init: str = "", dev_chat: str | None = None,
+async def api_map(init: str = "", dev_chat: str | None = None, dev_user: int | None = None,
                   x_init_data: str | None = Header(None)):
-    chat, uid = await viewer(x_init_data or init, dev_chat)
+    chat, uid, start_topic = await viewer(x_init_data or init, dev_chat, dev_user)
     topics, msgs = await db.chat_map(chat["id"])
+    me = None
+    if uid is not None:
+        reg = await db.get_regions(uid)
+        me = {"regions": reg["regions"] if reg else [],
+              "next_change": (reg["set_at"] + config.REGION_LOCK_DAYS * 86400) if reg else 0,
+              "votes": await db.my_votes(chat["id"], uid)}
     return {"chat": {"title": chat["title"], "is_forum": bool(chat["is_forum"]),
                      "public": bool(chat.get("username")), "links": links.message_link(
                          chat["id"], chat.get("username"), False, 0, 1) is not None},
             "topics": [topic_out(t, chat) for t in topics],
-            "polls": [poll_out(p, chat) for p in await db.chat_polls(chat["id"])],
+            "polls": [await poll_full(p, chat) for p in await db.chat_polls(chat["id"])],
+            "me": me, "start_topic": start_topic, "region_list": regions.GROUPS, "region_min": config.REGION_MIN,
             # шум на карту не идёт вообще, даже в граф
             "nodes": [dict(node_out(m, chat), mine=uid is not None and m["author_id"] == uid)
                       for m in msgs if m["kind"] != "noise"]}
@@ -537,7 +585,7 @@ async def api_map(init: str = "", dev_chat: str | None = None,
 @app.post("/api/unlink")
 async def api_unlink(request: Request, x_init_data: str | None = Header(None), dev_chat: str | None = None):
     """«Это не сюда»: автор убирает своё сообщение с места на карте, его разберут заново."""
-    chat, uid = await viewer(x_init_data or "", dev_chat)
+    chat, uid, _ = await viewer(x_init_data or "", dev_chat)
     body = await request.json()
     m = await db.get_message(chat["id"], int(body.get("message_id") or 0))
     if not m:
@@ -572,6 +620,49 @@ async def api_stream(request: Request, init: str = "", dev_chat: str | None = No
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/me/regions")
+async def api_set_regions(request: Request, x_init_data: str | None = Header(None), dev_chat: str | None = None,
+                          dev_user: int | None = None):
+    _, uid, _ = await viewer(x_init_data or "", dev_chat, dev_user)
+    if uid is None:
+        raise HTTPException(401, "Откройте карту из Telegram.")
+    rs = regions.clean((await request.json()).get("regions"))
+    if rs is None:
+        raise HTTPException(400, "Укажите одну или две области из списка.")
+    cur = await db.get_regions(uid)
+    if cur and cur["regions"] != rs:
+        until = cur["set_at"] + config.REGION_LOCK_DAYS * 86400
+        if time.time() < until:
+            raise HTTPException(409, "Регион можно менять раз в год. Следующая смена — " +
+                                time.strftime("%d.%m.%Y", time.gmtime(until)) + ".")
+    if not cur or cur["regions"] != rs:
+        await db.set_regions(uid, rs)
+    return {"ok": True, "regions": rs}
+
+
+@app.post("/api/vote")
+async def api_vote(request: Request, x_init_data: str | None = Header(None), dev_chat: str | None = None,
+                   dev_user: int | None = None):
+    chat, uid, _ = await viewer(x_init_data or "", dev_chat, dev_user)
+    if uid is None:
+        raise HTTPException(401, "Откройте карту из Telegram.")
+    body = await request.json()
+    p = await db.get_poll(str(body.get("poll_id") or ""))
+    if not p or p["chat_id"] != chat["id"] or (p.get("source") or "telegram") != "map":
+        raise HTTPException(404, "Голосование не найдено.")
+    if p["closed"]:
+        raise HTTPException(409, "Голосование закрыто.")
+    opt = body.get("option")
+    if not isinstance(opt, int) or not 0 <= opt < len(json.loads(p["options"])):
+        raise HTTPException(400, "Нет такого варианта.")
+    reg = await db.get_regions(uid)
+    if not reg:
+        raise HTTPException(428, "Чтобы голосовать, укажите свой регион.")
+    await db.cast_vote(p["poll_id"], uid, opt, reg["regions"])
+    await publish_poll(chat["id"], p["poll_id"])
+    return {"ok": True}
 
 
 @app.get("/healthz")
