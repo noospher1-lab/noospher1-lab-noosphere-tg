@@ -366,6 +366,7 @@ async def cmd_vote(msg: dict, arg: str):
     tid = await topic_of(cid, bool(chat.get("is_forum")), msg)
     await db.ensure_topic(cid, tid, None, "Общая тема" if chat.get("is_forum") else "Общий поток")
     await db.insert_poll(cid, tid, sent["message_id"], sent["poll"], tracked=True)
+    await db.mark_dirty(cid, tid)   # пересобрать карту, чтобы связать опрос с вариантами
     await publish_poll(cid, sent["poll"]["id"])
 
 
@@ -420,7 +421,9 @@ async def ai_pass():
         # пока разметка не догнала, сводка была бы по сырым меткам
         if ai.enabled() and any(not m["ai_done"] for m in msgs):
             continue
-        synth = await ai.synthesize(t["title"], msgs, json.loads(t["synth"]) if t["synth"] else None)
+        tpolls = [{"id": p["poll_id"], "question": p["question"], "options": json.loads(p["options"])}
+                  for p in await db.topic_polls(t["chat_id"], t["thread_id"])]
+        synth = await ai.synthesize(t["title"], msgs, json.loads(t["synth"]) if t["synth"] else None, tpolls)
         await db.save_synth(t["chat_id"], t["thread_id"], synth)
         hub.publish(t["chat_id"], {"type": "synth", "topic": t["thread_id"], "synth": synth})
 
@@ -431,6 +434,7 @@ def node_out(r: dict, chat: dict) -> dict:
     return {"id": r["message_id"], "topic": r["thread_id"], "parent": r["parent_id"],
             "author": r["author_name"], "text": r["text"], "date": r["date"], "kind": r["kind"],
             "relation": r["relation"], "summary": r["summary"], "edited": bool(r["edited"]),
+            "pending": ai.enabled() and not r["ai_done"],
             "link": links.message_link(chat["id"], chat.get("username"), bool(chat.get("is_forum")),
                                        r["thread_id"], r["message_id"])}
 

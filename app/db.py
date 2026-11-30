@@ -254,6 +254,12 @@ async def get_poll(poll_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+async def topic_polls(chat_id: int, thread_id: int) -> list[dict]:
+    cur = await _c().execute("SELECT * FROM polls WHERE chat_id = ? AND thread_id = ? ORDER BY created_at",
+                             (chat_id, thread_id))
+    return [dict(r) for r in await cur.fetchall()]
+
+
 async def chat_polls(chat_id: int) -> list[dict]:
     cur = await _c().execute("SELECT * FROM polls WHERE chat_id = ? ORDER BY created_at", (chat_id,))
     return [dict(r) for r in await cur.fetchall()]

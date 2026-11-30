@@ -96,3 +96,23 @@ def test_synth_drops_unknown_ids():
     assert [p["title"] for p in out["positions"]] == ["A"]
     assert out["positions"][0]["people"] == 1 and out["positions"][0]["message_ids"] == [1, 3]
     assert [q["message_id"] for q in out["open_questions"]] == [2]
+
+
+def test_filler_is_noise_but_short_points_are_not():
+    for t in ["Ого, завидую 😍", "+1", "ахахах", "Ну класс!", "согласен!"]:
+        assert placement.is_noise(t), t
+    for t in ["Виза около 80 евро", "А виза нужна?", "+1 к Кейптауну, дешевле выйдет"]:
+        assert not placement.is_noise(t), t
+
+
+def test_synth_links_poll_options():
+    from app import ai
+    msgs = [{"message_id": 1, "author_id": 10}, {"message_id": 2, "author_id": 11}]
+    polls = [{"id": "P", "question": "Куда?", "options": [{"text": "А", "votes": 3}, {"text": "Б", "votes": 1}]}]
+    out = ai._clean_synth({"positions": [
+        {"title": "А", "message_ids": [1], "poll": {"poll_id": "P", "option": 0}},
+        {"title": "Б", "message_ids": [2], "poll": {"poll_id": "P", "option": 7}},
+        {"title": "В", "message_ids": [2], "poll": {"poll_id": "X", "option": 0}}]}, msgs, polls)
+    assert out["positions"][0]["poll"] == {"poll_id": "P", "option": 0}
+    assert "poll" not in out["positions"][1] and "poll" not in out["positions"][2]
+    assert out["participants"] == 2

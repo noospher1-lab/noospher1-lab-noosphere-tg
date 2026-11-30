@@ -14,6 +14,11 @@ import re
 GENERAL = 0
 
 _ONLY_SYMBOLS = re.compile(r"^[\W_\d\s]*$", re.UNICODE)
+# Реплики, которые почти никогда не несут довода. Это только мгновенный
+# первый фильтр: окончательно решает дешёвая модель.
+_FILLER = re.compile(
+    r"^\W*(\+1?|плюс|согласен|согласна|согл|да|нет|ок|окей|ага|угу|спасибо|спс|ахах\w*|хаха\w*|лол|"
+    r"класс|супер|круто|огонь|ого|вау|завидую|ого,?\s*завидую|понял|поняла|ясно|жиза)\W*$", re.I | re.U)
 
 
 def extract(msg: dict) -> dict | None:
@@ -61,7 +66,11 @@ def resolve(ex: dict, is_forum: bool, lookup) -> tuple[int, int | None]:
 
 def is_noise(text: str) -> bool:
     t = text.strip()
-    return len(t) < 12 or bool(_ONLY_SYMBOLS.match(t))
+    if len(t) < 12 or _ONLY_SYMBOLS.match(t) or _FILLER.match(t):
+        return True
+    # короткая реплика без вопроса и без цифр почти всегда реакция
+    letters = re.sub(r"[\W\d_]", "", t)
+    return len(letters) < 16 and "?" not in t and not re.search(r"\d", t)
 
 
 def heuristic(text: str, parent_kind: str | None) -> dict:

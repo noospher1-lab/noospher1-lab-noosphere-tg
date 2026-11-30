@@ -73,6 +73,7 @@
       card.append(el("span", "name", t.title));
       const line = s.summary || (topicMsgs(t.id).length ? "Карта темы появится, когда наберётся несколько доводов." : "Обсуждение ещё не началось.");
       card.append(el("span", "line", line));
+      if (s.conclusions && s.conclusions.length) { const c = s.conclusions[0].text; card.append(el("span", "agree", "Сошлись: " + c.charAt(0).toLowerCase() + c.slice(1))); }
       const b = el("span", "badges");
       const npos = (s.positions || []).length, nq = openQuestions(t).length, np = topicPolls(t.id).length, nx = (s.cruxes || []).length;
       if (npos) b.append(el("span", "badge", plural(npos, "вариант", "варианта", "вариантов")));
@@ -109,15 +110,23 @@
 
     if (s.positions && s.positions.length) {
       const sec = section("Варианты", "люди");
-      const max = Math.max(...s.positions.map((p) => p.people), 1);
+      // мерить от всех, кто высказался в теме, а не от самого большого варианта:
+      // иначе вариант одного человека выглядит как «все за»
+      const base = Math.max(s.participants || 0, ...s.positions.map((p) => p.people), 1);
       s.positions.forEach((p, i) => {
         const key = t.id + ":" + i;
         const box = el("div", "pos");
         const b = btn(); b.setAttribute("aria-expanded", expanded.has(key));
         const h = el("span", "head");
-        h.append(el("span", null, p.title), el("span", "pnum", p.people + " " + (expanded.has(key) ? "▴" : "▾")));
-        const meter = el("span", "meter"); const fill = el("i"); fill.style.width = Math.round(100 * p.people / max) + "%"; meter.append(fill);
+        h.append(el("span", null, p.title), el("span", "pnum", p.people + " из " + base + " " + (expanded.has(key) ? "▴" : "▾")));
+        const meter = el("span", "meter"); const fill = el("i"); fill.style.width = Math.round(100 * p.people / base) + "%"; meter.append(fill);
         b.append(h, meter);
+        const poll = p.poll && polls.get(p.poll.poll_id);
+        if (poll && poll.tracked && poll.options[p.poll.option]) {
+          const v = poll.options[p.poll.option].votes;
+          const pct = poll.total ? Math.round(100 * v / poll.total) : 0;
+          b.append(el("span", "pvote", "В голосовании: " + plural(v, "голос", "голоса", "голосов") + " · " + pct + "%"));
+        }
         b.onclick = () => { expanded.has(key) ? expanded.delete(key) : expanded.add(key); render(); };
         box.append(b);
         if (expanded.has(key)) {
@@ -320,7 +329,7 @@
       g.append("circle").attr("class", "ring"); g.append("circle").attr("class", "body"); g.append("text").attr("text-anchor", "middle");
       return g;
     });
-    nodeSel.attr("class", (d) => "node" + (d.topicNode ? " topic" : "") + (d.open ? " open" : "") + (!d.topicNode && d.m.kind === "clarification" ? " minor" : ""));
+    nodeSel.attr("class", (d) => "node" + (d.topicNode ? " topic" : "") + (d.open ? " open" : "") + (!d.topicNode && (d.m.kind === "clarification" || d.m.pending) ? " minor" : ""));
     nodeSel.select("circle.body").attr("r", (d) => d.r).style("fill", (d) => d.topicNode ? null : color(d.m));
     nodeSel.select("circle.ring").attr("r", (d) => d.r + 4).attr("display", (d) => d.open ? null : "none");
     nodeSel.select("text").text((d) => d.topicNode ? short(d.title, 28) : "").attr("dy", (d) => d.r + 15);

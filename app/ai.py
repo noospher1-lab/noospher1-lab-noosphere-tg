@@ -80,6 +80,7 @@ SYSTEM_SYNTH = """Ты строишь карту обсуждения одной
 - conclusions — только то, с чем согласились люди из разных позиций. Нет такого — пустой список.
 - Уточнение с ответом не выноси отдельным пунктом. Если ответ важен для темы, включи его как довод или факт в нужную позицию.
 - Не включай приветствия, оффтоп, организационное, перепалки. Из эмоционального сообщения бери только довод.
+- Если есть polls — это голосования в теме. Если вариант ответа опроса совпадает по смыслу с позицией, добавь позиции "poll": {"poll_id": "id опроса", "option": номер варианта с нуля}. Не совпадает — не добавляй.
 - Если есть previous — это прошлая карта. Сохраняй прежние формулировки позиций, пока они верны, чтобы карта не прыгала."""
 
 
@@ -116,7 +117,7 @@ async def classify(items: list[dict]) -> dict[int, dict]:
     return out
 
 
-def _clean_synth(data: dict, msgs: list[dict]) -> dict:
+def _clean_synth(data: dict, msgs: list[dict], polls: list[dict] | None = None) -> dict:
     valid = {m["message_id"] for m in msgs}
     author_of = {m["message_id"]: m["author_id"] for m in msgs}
 
@@ -138,12 +139,18 @@ def _clean_synth(data: dict, msgs: list[dict]) -> dict:
                 out.append({"text": str(a["text"])[:200], "message_ids": mids, "fact": bool(a.get("fact"))})
         return out
 
+    poll_opts = {p["id"]: len(p["options"]) for p in (polls or [])}
     positions = []
     for p in (data.get("positions") or [])[:6]:
         mids = ids(p.get("message_ids"))
         if p.get("title") and mids:
-            positions.append({"title": str(p["title"])[:160], "message_ids": mids, "people": people(mids),
-                              "for": args(p.get("for")), "against": args(p.get("against"))})
+            pos = {"title": str(p["title"])[:160], "message_ids": mids, "people": people(mids),
+                   "for": args(p.get("for")), "against": args(p.get("against"))}
+            link = p.get("poll") or {}
+            if link.get("poll_id") in poll_opts and isinstance(link.get("option"), int) \
+                    and 0 <= link["option"] < poll_opts[link["poll_id"]]:
+                pos["poll"] = {"poll_id": link["poll_id"], "option": link["option"]}
+            positions.append(pos)
     positions.sort(key=lambda p: -p["people"])
     cruxes = []
     for c in (data.get("cruxes") or [])[:4]:
@@ -159,7 +166,9 @@ def _clean_synth(data: dict, msgs: list[dict]) -> dict:
         if c.get("text") and mids:
             conclusions.append({"text": str(c["text"])[:200], "message_ids": mids})
     return {"summary": str(data.get("summary") or "")[:400], "positions": positions, "cruxes": cruxes,
-            "open_questions": questions, "conclusions": conclusions, "source": "ai"}
+            "open_questions": questions, "conclusions": conclusions, "source": "ai",
+            # сколько людей вообще высказалось по существу: от этого числа меряются варианты
+            "participants": len({m["author_id"] for m in msgs})}
 
 
 def fallback_synth(msgs: list[dict]) -> dict:
@@ -171,7 +180,8 @@ def fallback_synth(msgs: list[dict]) -> dict:
             "source": "rules"}
 
 
-async def synthesize(title: str, msgs: list[dict], previous: dict | None = None) -> dict:
+async def synthesize(title: str, msgs: list[dict], previous: dict | None = None,
+                     polls: list[dict] | None = None) -> dict:
     meaningful = [m for m in msgs if m["kind"] != "noise"]
     if not enabled() or sum(1 for m in meaningful if m["kind"] in SUBSTANTIVE) < 3:
         return fallback_synth(msgs)
@@ -181,11 +191,14 @@ async def synthesize(title: str, msgs: list[dict], previous: dict | None = None)
     payload = {"topic": title, "messages": [
         {"id": m["message_id"], "participant": alias[m["author_id"]], "parent": m["parent_id"],
          "kind": m["kind"], "text": m["text"]} for m in meaningful]}
+    if polls:
+        payload["polls"] = [{"id": p["id"], "question": p["question"], "options": [o["text"] for o in p["options"]]}
+                            for p in polls]
     if previous and previous.get("source") == "ai":
         payload["previous"] = {"positions": [p["title"] for p in previous.get("positions", [])],
                                "cruxes": [c["text"] for c in previous.get("cruxes", [])]}
     data = await _ask(config.MODEL_SYNTH, SYSTEM_SYNTH, payload, 4000)
-    return _clean_synth(data, meaningful)
+    return _clean_synth(data, meaningful, polls)
 
 
 def instant_labels(text: str, parent_kind: str | None) -> dict:
