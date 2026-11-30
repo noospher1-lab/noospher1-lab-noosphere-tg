@@ -168,7 +168,9 @@ def _clean_synth(data: dict, msgs: list[dict], polls: list[dict] | None = None) 
     return {"summary": str(data.get("summary") or "")[:400], "positions": positions, "cruxes": cruxes,
             "open_questions": questions, "conclusions": conclusions, "source": "ai",
             # сколько людей вообще высказалось по существу: от этого числа меряются варианты
-            "participants": len({m["author_id"] for m in msgs})}
+            "participants": len({m["author_id"] for m in msgs}),
+            # сколько людей заняли хоть какую-то позицию: от этого числа меряются варианты
+            "with_position": len({author_of[i] for p in positions for i in p["message_ids"]})}
 
 
 def fallback_synth(msgs: list[dict]) -> dict:

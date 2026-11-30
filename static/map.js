@@ -110,22 +110,37 @@
 
     if (s.positions && s.positions.length) {
       const sec = section("Варианты", "люди");
-      // мерить от всех, кто высказался в теме, а не от самого большого варианта:
-      // иначе вариант одного человека выглядит как «все за»
-      const base = Math.max(s.participants || 0, ...s.positions.map((p) => p.people), 1);
-      s.positions.forEach((p, i) => {
-        const key = t.id + ":" + i;
+      // мерить от тех, кто занял позицию, а не от всех, кто писал: факт или
+      // вопрос — ещё не позиция, иначе все варианты выглядят пустыми
+      const base = Math.max(s.with_position || s.participants || 0, ...s.positions.map((p) => p.people), 1);
+      const topicHasPoll = s.positions.some((p) => p.poll && polls.has(p.poll.poll_id));
+      const vote = (p) => {
+        const poll = p.poll && polls.get(p.poll.poll_id);
+        if (!poll || !poll.tracked || !poll.options[p.poll.option]) return null;
+        const v = poll.options[p.poll.option].votes;
+        return { v, pct: poll.total ? Math.round(100 * v / poll.total) : 0 };
+      };
+      // порядок по большей из двух долей: в чате и в голосовании,
+      // чтобы лидер опроса не оказался внизу из-за того, что о нём мало писали
+      const ranked = s.positions.map((p) => ({ p, vt: vote(p), talk: Math.round(100 * p.people / base) }))
+        .sort((a, b) => Math.max(b.talk, b.vt ? b.vt.pct : 0) - Math.max(a.talk, a.vt ? a.vt.pct : 0));
+      ranked.forEach(({ p, vt, talk }) => {
+        const key = t.id + ":" + p.title;
         const box = el("div", "pos");
         const b = btn(); b.setAttribute("aria-expanded", expanded.has(key));
         const h = el("span", "head");
         h.append(el("span", null, p.title), el("span", "pnum", p.people + " из " + base + " " + (expanded.has(key) ? "▴" : "▾")));
-        const meter = el("span", "meter"); const fill = el("i"); fill.style.width = Math.round(100 * p.people / base) + "%"; meter.append(fill);
+        const meter = el("span", "meter"); const fill = el("i"); fill.style.width = talk + "%"; meter.append(fill);
         b.append(h, meter);
-        const poll = p.poll && polls.get(p.poll.poll_id);
-        if (poll && poll.tracked && poll.options[p.poll.option]) {
-          const v = poll.options[p.poll.option].votes;
-          const pct = poll.total ? Math.round(100 * v / poll.total) : 0;
-          b.append(el("span", "pvote", "В голосовании: " + plural(v, "голос", "голоса", "голосов") + " · " + pct + "%"));
+        if (vt) {
+          b.append(el("span", "pvote", "В голосовании: " + plural(vt.v, "голос", "голоса", "голосов") + " · " + vt.pct + "%"));
+          if (Math.abs(vt.pct - talk) >= 25) {
+            b.append(el("span", "pdiff", vt.pct > talk
+              ? "В голосовании этот вариант поддержали заметно больше, чем высказались в чате"
+              : "В чате за этот вариант высказались заметно больше, чем проголосовали"));
+          }
+        } else if (topicHasPoll) {
+          b.append(el("span", "pnovote", "Такого пункта в голосовании нет"));
         }
         b.onclick = () => { expanded.has(key) ? expanded.delete(key) : expanded.add(key); render(); };
         box.append(b);
@@ -262,7 +277,16 @@
     $("tabGraph").setAttribute("aria-selected", v === "graph");
     $("tree").hidden = v !== "tree";
     $("graphView").hidden = v !== "graph";
-    if (v === "graph") { graphTopic = openTopic === null ? "all" : openTopic; fitted = false; renderChips(); build(); }
+    if (v === "graph") {
+      // граф всех тем сразу нечитаем: открываем текущую тему, а с главного — самую активную
+      if (openTopic !== null) graphTopic = openTopic;
+      else {
+        let best = null, n = 0;
+        for (const t of topics.values()) { const k = topicMsgs(t.id).length; if (k > n) { n = k; best = t.id; } }
+        graphTopic = best === null ? "all" : best;
+      }
+      fitted = false; renderChips(); build();
+    }
   }
   $("tabTree").onclick = () => setView("tree");
   $("tabGraph").onclick = () => setView("graph");

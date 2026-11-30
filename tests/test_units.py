@@ -115,4 +115,4 @@ def test_synth_links_poll_options():
         {"title": "В", "message_ids": [2], "poll": {"poll_id": "X", "option": 0}}]}, msgs, polls)
     assert out["positions"][0]["poll"] == {"poll_id": "P", "option": 0}
     assert "poll" not in out["positions"][1] and "poll" not in out["positions"][2]
-    assert out["participants"] == 2
+    assert out["participants"] == 2 and out["with_position"] == 2
