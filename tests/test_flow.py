@@ -152,3 +152,15 @@ def test_noise_not_on_map(client):
     hook(client, msg(951, "Решение примут в декабре, это есть в повестке Совета.", reply=topic_start))
     d = wait_map(client, init_for(7), lambda d: any(n["id"] == 951 for n in d["nodes"]))
     assert not any(n["id"] == 950 for n in d["nodes"])
+
+
+def test_unlink_only_own_message(client):
+    topic_start = {"message_id": 500, "forum_topic_created": {"name": "x"}}
+    hook(client, msg(960, "Решение примут в декабре, это есть в повестке Совета.", uid=7, reply=topic_start))
+    hook(client, msg(961, "Нет, голосование перенесли на весну, я читал повестку.", uid=8, reply={"message_id": 960}))
+    d = wait_map(client, init_for(7), lambda d: any(n["id"] == 961 for n in d["nodes"]))
+    mine = {n["id"]: n["mine"] for n in d["nodes"]}
+    assert mine[960] is True and mine[961] is False
+    h = {"X-Init-Data": init_for(7)}
+    assert client.post("/api/unlink", json={"message_id": 960}, headers=h).status_code == 200
+    assert client.post("/api/unlink", json={"message_id": 961}, headers=h).status_code == 403

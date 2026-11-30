@@ -24,8 +24,8 @@ MODEL_FAST = _env("MODEL_FAST", "claude-haiku-4-5")
 MODEL_SYNTH = _env("MODEL_SYNTH", "claude-sonnet-4-5")
 
 AI_WORKER = _env("AI_WORKER", "1") == "1"
-AI_INTERVAL = int(_env("AI_INTERVAL", "15"))      # секунд между проходами разметки
-SYNTH_GAP = int(_env("SYNTH_GAP", "90"))          # не чаще раза в N секунд на тему
+AI_INTERVAL = int(_env("AI_INTERVAL", "15"))      # секунд между проходами разметки и карты
+SYNTH_GAP = int(_env("SYNTH_GAP", "90"))          # без ключа ИИ: пересборка карты по правилам
 
 # Только для локальной разработки: карта открывается в браузере без Telegram.
 # При заданном PUBLIC_URL выключается принудительно, чтобы не уехать в прод.
@@ -39,3 +39,12 @@ def webhook_secret() -> str:
     if explicit:
         return explicit
     return hmac.new(BOT_TOKEN.encode(), b"noo-webhook", hashlib.sha256).hexdigest()[:48]
+
+# --- карта как память (mapper.py) ---
+DUP_SIM = float(_env("DUP_SIM", "0.85"))          # выше — повтор, прикрепить без модели
+PLACE_SIM = float(_env("PLACE_SIM", "0.5"))       # выше — кандидат, решает дешёвая модель
+INBOX_MIN = int(_env("INBOX_MIN", "12"))          # столько нового во входящих — правим карту
+INBOX_MAX_AGE = int(_env("INBOX_MAX_AGE", "900")) # или если самое старое ждёт дольше, сек
+UPDATE_GAP = int(_env("UPDATE_GAP", "60"))        # не чаще раза в N секунд на тему
+CONSOLIDATE_EVERY = int(_env("CONSOLIDATE_EVERY", "86400"))  # уборка карты раз в сутки
+PROMOTE_REPLIES = int(_env("PROMOTE_REPLIES", "3"))  # столько ответов — сообщение важное

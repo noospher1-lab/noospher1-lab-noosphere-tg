@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, config, db, hub, links, placement, tg
+from . import ai, auth, config, db, embed, hub, links, mapper, placement, tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("noo")
@@ -50,6 +50,8 @@ async def lifespan(app: FastAPI):
     else:
         log.warning("BOT_TOKEN не задан — бот выключен, работает только карта")
     if config.AI_WORKER:
+        if ai.enabled():
+            embed.warm()
         tasks.append(asyncio.create_task(ai_loop()))
     try:
         yield
@@ -397,10 +399,12 @@ async def ai_loop():
 
 
 async def ai_pass():
+    # 1) дешёвая модель размечает новые сообщения
     rows = await db.pending(40)
     by_chat: dict[int, list[dict]] = defaultdict(list)
     for r in rows:
         by_chat[r["chat_id"]].append(r)
+    touched: set[tuple[int, int]] = set()
     for cid, batch in by_chat.items():
         items = []
         for r in batch:
@@ -413,19 +417,31 @@ async def ai_pass():
             if not lab:
                 continue
             await db.set_labels(cid, r["message_id"], lab["kind"], lab["relation"], lab["summary"])
-            if lab["kind"] in ai.SUBSTANTIVE or r["edited"]:
-                await db.mark_dirty(cid, r["thread_id"])
+            if r["edited"] or r["map_state"] == "linked":
+                await db.unlink_message(cid, r["message_id"])   # смысл мог измениться
+                touched.add((cid, r["thread_id"]))
+            await db.set_map_state(cid, r["message_id"], "pending" if lab["kind"] in ai.SUBSTANTIVE else "ignored")
             hub.publish(cid, {"type": "node", "node": node_out(await db.get_message(cid, r["message_id"]), chat)})
-    for t in await db.dirty_topics(config.SYNTH_GAP if ai.enabled() else 0):
+    if ai.enabled():
+        # 2) прикрепление по смыслу, 3) правки карты по входящим, 4) редкая уборка
+        touched |= await mapper.route_pass()
+        touched |= await mapper.update_pass()
+        touched |= await mapper.consolidate_pass()
+        for cid, tid in touched:
+            await publish_map(cid, tid)
+        return
+    # без ключа ИИ — карта по правилам: только вопросы без ответа
+    for t in await db.dirty_topics(config.SYNTH_GAP):
         msgs = await db.topic_messages(t["chat_id"], t["thread_id"])
-        # пока разметка не догнала, сводка была бы по сырым меткам
-        if ai.enabled() and any(not m["ai_done"] for m in msgs):
-            continue
-        tpolls = [{"id": p["poll_id"], "question": p["question"], "options": json.loads(p["options"])}
-                  for p in await db.topic_polls(t["chat_id"], t["thread_id"])]
-        synth = await ai.synthesize(t["title"], msgs, json.loads(t["synth"]) if t["synth"] else None, tpolls)
+        synth = ai.fallback_synth(msgs)
         await db.save_synth(t["chat_id"], t["thread_id"], synth)
         hub.publish(t["chat_id"], {"type": "synth", "topic": t["thread_id"], "synth": synth})
+
+
+async def publish_map(cid: int, tid: int):
+    synth = await mapper.render(cid, tid)
+    await db.save_synth(cid, tid, synth)
+    hub.publish(cid, {"type": "synth", "topic": tid, "synth": synth})
 
 
 # --- карта (мини-приложение) ------------------------------------------------------
@@ -473,11 +489,16 @@ async def can_view(chat: dict, user_id: int) -> bool:
 
 
 async def viewer_chat(init: str, dev_chat: str | None) -> dict:
+    return (await viewer(init, dev_chat))[0]
+
+
+async def viewer(init: str, dev_chat: str | None) -> tuple[dict, int | None]:
+    """Чат и id пользователя, который смотрит карту (в режиме разработки — без пользователя)."""
     if config.DEV_NOAUTH and dev_chat:
         chat = await db.get_chat(int(dev_chat))
         if not chat:
             raise HTTPException(404, "чат не найден")
-        return chat
+        return chat, None
     if not state["bot"]:
         raise HTTPException(503, "бот не настроен")
     try:
@@ -490,7 +511,7 @@ async def viewer_chat(init: str, dev_chat: str | None) -> dict:
         raise HTTPException(404, "Эта карта не найдена. Откройте её кнопкой из чата.")
     if not await can_view(chat, d["user"]["id"]):
         raise HTTPException(403, "Карту видят только участники группы.")
-    return chat
+    return chat, d["user"]["id"]
 
 
 @app.get("/app")
@@ -501,7 +522,7 @@ async def app_page():
 @app.get("/api/map")
 async def api_map(init: str = "", dev_chat: str | None = None,
                   x_init_data: str | None = Header(None)):
-    chat = await viewer_chat(x_init_data or init, dev_chat)
+    chat, uid = await viewer(x_init_data or init, dev_chat)
     topics, msgs = await db.chat_map(chat["id"])
     return {"chat": {"title": chat["title"], "is_forum": bool(chat["is_forum"]),
                      "public": bool(chat.get("username")), "links": links.message_link(
@@ -509,7 +530,24 @@ async def api_map(init: str = "", dev_chat: str | None = None,
             "topics": [topic_out(t, chat) for t in topics],
             "polls": [poll_out(p, chat) for p in await db.chat_polls(chat["id"])],
             # шум на карту не идёт вообще, даже в граф
-            "nodes": [node_out(m, chat) for m in msgs if m["kind"] != "noise"]}
+            "nodes": [dict(node_out(m, chat), mine=uid is not None and m["author_id"] == uid)
+                      for m in msgs if m["kind"] != "noise"]}
+
+
+@app.post("/api/unlink")
+async def api_unlink(request: Request, x_init_data: str | None = Header(None), dev_chat: str | None = None):
+    """«Это не сюда»: автор убирает своё сообщение с места на карте, его разберут заново."""
+    chat, uid = await viewer(x_init_data or "", dev_chat)
+    body = await request.json()
+    m = await db.get_message(chat["id"], int(body.get("message_id") or 0))
+    if not m:
+        raise HTTPException(404, "Сообщение не найдено.")
+    if uid is not None and m["author_id"] != uid:
+        raise HTTPException(403, "Переместить можно только своё сообщение.")
+    await db.unlink_message(chat["id"], m["message_id"])
+    await db.set_map_state(chat["id"], m["message_id"], "inbox")
+    await publish_map(chat["id"], m["thread_id"])
+    return {"ok": True}
 
 
 @app.get("/api/stream")

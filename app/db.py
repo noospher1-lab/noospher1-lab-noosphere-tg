@@ -56,6 +56,33 @@ CREATE TABLE IF NOT EXISTS polls (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS polls_chat ON polls (chat_id);
+-- Карта темы как память: элементы с постоянными id и прикрепления к ним
+CREATE TABLE IF NOT EXISTS elements (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id     INTEGER NOT NULL,
+    thread_id   INTEGER NOT NULL,
+    type        TEXT NOT NULL,        -- position | argument | crux | question | conclusion
+    parent_id   INTEGER,              -- у довода: id варианта
+    side        TEXT,                 -- у довода: for | against
+    text        TEXT NOT NULL,
+    fact        INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'active',  -- active | closed | merged | retracted
+    merged_into INTEGER,
+    poll_id     TEXT,
+    poll_option INTEGER,
+    vec         BLOB,                 -- эмбеддинг текста элемента
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS elements_topic ON elements (chat_id, thread_id, status);
+CREATE TABLE IF NOT EXISTS links (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    element_id INTEGER NOT NULL,
+    how        TEXT NOT NULL,         -- auto | router | model | answer
+    PRIMARY KEY (chat_id, message_id, element_id)
+);
+CREATE INDEX IF NOT EXISTS links_element ON links (element_id);
 CREATE INDEX IF NOT EXISTS messages_pending ON messages (ai_done) WHERE ai_done = 0;
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat_id, thread_id);
 """
@@ -74,7 +101,25 @@ async def init(path: str):
     _db.row_factory = aiosqlite.Row
     await _db.execute("PRAGMA journal_mode=WAL")
     await _db.executescript(SCHEMA)
+    for table, col, ddl in MIGRATIONS:
+        cur = await _db.execute(f"PRAGMA table_info({table})")
+        if col not in {r[1] for r in await cur.fetchall()}:
+            await _db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    await _db.execute("CREATE INDEX IF NOT EXISTS messages_map ON messages (chat_id, thread_id, map_state)")
     await _db.commit()
+
+
+# Колонки, добавленные после первой версии: база на Railway уже существует
+MIGRATIONS = [
+    # none — ещё не размечено; pending — ждёт прикрепления; linked; inbox — новое
+    # или важное, его разберёт сильная модель; ignored — для карты не нужно
+    ("messages", "map_state", "TEXT NOT NULL DEFAULT 'none'"),
+    ("messages", "inbox_at", "INTEGER"),
+    ("messages", "promoted", "INTEGER NOT NULL DEFAULT 0"),
+    ("topics", "summary", "TEXT"),
+    ("topics", "map_at", "INTEGER NOT NULL DEFAULT 0"),
+    ("topics", "consolidated_at", "INTEGER NOT NULL DEFAULT 0"),
+]
 
 
 async def close():
@@ -116,7 +161,8 @@ async def get_chat(chat_id: int) -> dict | None:
 async def migrate_chat(old: int, new: int):
     """Обычная группа стала супергруппой: у неё новый id, а сообщения те же."""
     c = _c()
-    for table, col in (("topics", "chat_id"), ("messages", "chat_id"), ("polls", "chat_id")):
+    for table, col in (("topics", "chat_id"), ("messages", "chat_id"), ("polls", "chat_id"),
+                       ("elements", "chat_id"), ("links", "chat_id")):
         await c.execute(f"UPDATE OR IGNORE {table} SET {col} = ? WHERE {col} = ?", (new, old))
     await c.execute("DELETE FROM chats WHERE id = ?", (old,))
     await c.commit()
@@ -262,4 +308,125 @@ async def topic_polls(chat_id: int, thread_id: int) -> list[dict]:
 
 async def chat_polls(chat_id: int) -> list[dict]:
     cur = await _c().execute("SELECT * FROM polls WHERE chat_id = ? ORDER BY created_at", (chat_id,))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+# --- карта темы: элементы, прикрепления, входящие ------------------------------
+
+async def set_map_state(chat_id: int, message_id: int, state: str):
+    await _c().execute(
+        "UPDATE messages SET map_state = ?, inbox_at = CASE WHEN ? = 'inbox' THEN ? ELSE inbox_at END "
+        "WHERE chat_id = ? AND message_id = ?", (state, state, _now(), chat_id, message_id))
+    await _c().commit()
+
+
+async def messages_in_state(state: str, limit: int = 200) -> list[dict]:
+    cur = await _c().execute("SELECT * FROM messages WHERE map_state = ? ORDER BY date LIMIT ?", (state, limit))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def inbox(chat_id: int, thread_id: int, limit: int = 60) -> list[dict]:
+    cur = await _c().execute(
+        "SELECT * FROM messages WHERE chat_id = ? AND thread_id = ? AND map_state = 'inbox' ORDER BY date LIMIT ?",
+        (chat_id, thread_id, limit))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def inbox_topics() -> list[dict]:
+    cur = await _c().execute(
+        "SELECT m.chat_id, m.thread_id, COUNT(*) AS n, MIN(m.inbox_at) AS oldest, t.map_at, t.title "
+        "FROM messages m JOIN topics t ON t.chat_id = m.chat_id AND t.thread_id = m.thread_id "
+        "WHERE m.map_state = 'inbox' GROUP BY m.chat_id, m.thread_id")
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def add_element(chat_id: int, thread_id: int, type_: str, text: str, parent_id: int | None = None,
+                      side: str | None = None, fact: bool = False) -> int:
+    cur = await _c().execute(
+        "INSERT INTO elements (chat_id, thread_id, type, parent_id, side, text, fact, created_at, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?)", (chat_id, thread_id, type_, parent_id, side, text, 1 if fact else 0, _now(), _now()))
+    await _c().commit()
+    return cur.lastrowid
+
+
+async def update_element(element_id: int, **fields):
+    if not fields:
+        return
+    fields["updated_at"] = _now()
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    await _c().execute(f"UPDATE elements SET {cols} WHERE id = ?", (*fields.values(), element_id))
+    await _c().commit()
+
+
+async def elements(chat_id: int, thread_id: int, active_only: bool = True) -> list[dict]:
+    q = "SELECT * FROM elements WHERE chat_id = ? AND thread_id = ?"
+    if active_only:
+        q += " AND status = 'active'"
+    cur = await _c().execute(q + " ORDER BY id", (chat_id, thread_id))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def link(chat_id: int, message_id: int, element_id: int, how: str):
+    await _c().execute("INSERT OR IGNORE INTO links (chat_id, message_id, element_id, how) VALUES (?,?,?,?)",
+                       (chat_id, message_id, element_id, how))
+    await _c().commit()
+
+
+async def unlink_message(chat_id: int, message_id: int):
+    await _c().execute("DELETE FROM links WHERE chat_id = ? AND message_id = ?", (chat_id, message_id))
+    await _c().commit()
+
+
+async def move_links(from_id: int, into_id: int):
+    await _c().execute("UPDATE OR IGNORE links SET element_id = ? WHERE element_id = ?", (into_id, from_id))
+    await _c().execute("DELETE FROM links WHERE element_id = ?", (from_id,))
+    await _c().execute("UPDATE elements SET parent_id = ? WHERE parent_id = ?", (into_id, from_id))
+    await _c().commit()
+
+
+async def topic_links(chat_id: int, thread_id: int) -> list[dict]:
+    cur = await _c().execute(
+        "SELECT l.element_id, l.message_id, l.how, m.author_id, m.date FROM links l "
+        "JOIN messages m ON m.chat_id = l.chat_id AND m.message_id = l.message_id "
+        "WHERE l.chat_id = ? AND m.thread_id = ? AND m.kind <> 'noise'", (chat_id, thread_id))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def topic_authors(chat_id: int, thread_id: int) -> list[int]:
+    """Авторы по существу, в порядке первого сообщения: из этого — псевдонимы У1, У2."""
+    cur = await _c().execute(
+        "SELECT author_id, MIN(date) AS d FROM messages WHERE chat_id = ? AND thread_id = ? AND kind <> 'noise' "
+        "GROUP BY author_id ORDER BY d", (chat_id, thread_id))
+    return [r["author_id"] for r in await cur.fetchall()]
+
+
+async def reply_counts(chat_id: int, thread_id: int) -> dict[int, int]:
+    cur = await _c().execute(
+        "SELECT parent_id, COUNT(*) AS n FROM messages WHERE chat_id = ? AND thread_id = ? AND parent_id IS NOT NULL "
+        "AND kind <> 'noise' GROUP BY parent_id", (chat_id, thread_id))
+    return {r["parent_id"]: r["n"] for r in await cur.fetchall()}
+
+
+async def set_topic_map(chat_id: int, thread_id: int, summary: str | None = None, consolidated: bool = False):
+    sets, vals = ["map_at = ?"], [_now()]
+    if summary is not None:
+        sets.append("summary = ?"); vals.append(summary)
+    if consolidated:
+        sets.append("consolidated_at = ?"); vals.append(_now())
+    await _c().execute(f"UPDATE topics SET {', '.join(sets)} WHERE chat_id = ? AND thread_id = ?",
+                       (*vals, chat_id, thread_id))
+    await _c().commit()
+
+
+async def topics_for_consolidation(every: int) -> list[dict]:
+    cur = await _c().execute(
+        "SELECT * FROM topics WHERE map_at > consolidated_at AND consolidated_at <= ?", (_now() - every,))
+    return [dict(r) for r in await cur.fetchall()]
+
+
+async def messages_by_ids(chat_id: int, ids: list[int]) -> list[dict]:
+    if not ids:
+        return []
+    q = ",".join("?" * len(ids))
+    cur = await _c().execute(f"SELECT * FROM messages WHERE chat_id = ? AND message_id IN ({q})", (chat_id, *ids))
     return [dict(r) for r in await cur.fetchall()]

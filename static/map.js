@@ -243,6 +243,18 @@
     if (par) box.append(el("div", "parent", "в ответ " + par.author + ": " + short(par.text, 140)));
     box.append(el("div", "text", m.text));
     if (m.link) { const b = btn("primary", "Перейти к сообщению и ответить"); b.onclick = () => openLink(m.link); box.append(b); }
+    if (m.mine && init) {
+      // своё сообщение можно убрать с места на карте — его разберут заново
+      const u = btn("secondary", "Моё сообщение не про это");
+      u.onclick = async () => {
+        u.disabled = true;
+        try {
+          const r = await fetch("/api/unlink", { method: "POST", headers: { "Content-Type": "application/json", "X-Init-Data": init }, body: JSON.stringify({ message_id: m.id }) });
+          u.textContent = r.ok ? "Убрано, сообщение разберут заново" : "Не получилось, попробуйте позже";
+        } catch (e) { u.textContent = "Нет связи с сервером"; }
+      };
+      box.append(u);
+    }
     else box.append(el("div", "nolink", "В обычной группе Telegram не даёт ссылок на сообщения. Включите «Темы» в настройках группы."));
     return box;
   }
