@@ -576,4 +576,4 @@ async def api_stream(request: Request, init: str = "", dev_chat: str | None = No
 
 @app.get("/healthz")
 async def healthz():
-    return {"ok": True, "bot": bool(state["bot"]), "ai": ai.enabled()}
+    return {"ok": True, "bot": bool(state["bot"]), "ai": ai.enabled(), "embed": embed.status()}

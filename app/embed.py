@@ -60,6 +60,15 @@ async def embed_texts(texts: list[str]) -> list[np.ndarray] | None:
     return await asyncio.to_thread(_embed_sync, texts)
 
 
+def status() -> str:
+    """Для /healthz: ready — модель загружена, loading — ещё качается, off — недоступна."""
+    if _model is not None:
+        return "ready"
+    if _failed or not ENABLED:
+        return "off"
+    return "loading"
+
+
 def warm():
     """Загрузить модель в фоне при старте, чтобы первый проход не ждал."""
     threading.Thread(target=_load, daemon=True).start()
