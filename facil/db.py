@@ -13,7 +13,8 @@ from . import config
 SCHEMA = """
 create table if not exists participants(
   pid text primary key, nick text unique, agreed int default 0, joined_at real,
-  round int default 0, step text default 'rules', scratch text default '{}');
+  round int default 0, step text default 'rules', scratch text default '{}',
+  strikes int default 0, kicked int default 0);
 create table if not exists delivery(pid text primary key, chat_id int unique);
 create table if not exists invites(code text primary key, used int default 0);
 create table if not exists rounds(n int primary key, status text, opened_at real, closed_at real);
@@ -116,7 +117,12 @@ def forget(pid: str):
 
 
 def active_pids() -> list[str]:
-    return [r["pid"] for r in q("select p.pid from participants p join delivery d on d.pid=p.pid where p.agreed=1")]
+    return [r["pid"] for r in q("select p.pid from participants p join delivery d on d.pid=p.pid "
+                               "where p.agreed=1 and p.kicked=0")]
+
+
+def by_nick(nick: str) -> dict | None:
+    return _load(one("select * from participants where lower(nick)=lower(?)", nick.strip()))
 
 
 # --- приглашения ---

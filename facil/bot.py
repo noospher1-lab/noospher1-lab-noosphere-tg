@@ -100,6 +100,9 @@ async def on_message(cid: int, uid: int | None, msg: dict):
     if not p:
         await send(cid, "Это бот закрытого теста Noosphere. Войти можно только по ссылке-приглашению.")
         return
+    if p["kicked"]:
+        await send(cid, KICKED_TEXT)
+        return
     if msg.get("voice") or msg.get("audio"):
         text = await from_voice(cid, msg.get("voice") or msg.get("audio"))
         if not text:
@@ -165,6 +168,9 @@ def rules_kb():
 async def on_button(cid: int, data: str):
     p = db.by_chat(cid)
     if not p:
+        return
+    if p["kicked"] and not data.startswith("forget:"):
+        await send(cid, KICKED_TEXT)
         return
     pid, sc = p["pid"], p["scratch"]
 
@@ -309,11 +315,35 @@ async def answer(p: dict, text: str):
         db.set_state(pid, step="ring", scratch=sc)
         await to(pid, r["ring"] + "\n\nВерно я понял?", ring_kb())
         return
+    if r["action"] == "rules":
+        await strike(p, r["text"])
+        return
     if r["action"] == "ask":
         sc["clar"] = sc.get("clar", 0) + 1
         db.set_state(pid, scratch=sc)
     db.add_turn(pid, n, qi, "bot", r["text"])
     await to(pid, r["text"] if r["action"] != "tech" else r["text"] + "\n\nА что думаешь ты?")
+
+
+KICKED_TEXT = "Ты исключён из теста за нарушение правил. Удалить свои ответы: /forget"
+
+
+async def strike(p: dict, reminder: str):
+    """Ответ с оскорблением или пожеланием смерти в карточку не идёт. Сначала
+    напоминание, на STRIKES_WARN — предупреждение и сигнал организатору,
+    исключает организатор сам командой /kick."""
+    pid = p["pid"]
+    db.ex("update participants set strikes=strikes+1 where pid=?", pid)
+    n = db.by_pid(pid)["strikes"]
+    text = reminder or "Здесь договорились без оскорблений. Скажи то же самое без них, пожалуйста."
+    if n >= config.STRIKES_WARN:
+        text += "\n\nЭто уже не первое нарушение. Следующее — и организатор исключит тебя из теста."
+        for a in config.ADMIN_IDS:
+            try:
+                await send(a, f"{p['nick']}: нарушений правил — {n}. Исключить: /kick {p['nick']}")
+            except Exception:
+                log.exception("admin notify")
+    await to(pid, text)
 
 
 async def save_card(p: dict, public: bool):
@@ -618,6 +648,26 @@ async def a_results(cid, arg):
     await send(cid, "\n".join(lines))
 
 
+async def a_kick(cid, arg):
+    p = db.by_nick(arg) if arg else None
+    if not p:
+        await send(cid, "Кого исключить? /kick Участник АБ12")
+        return
+    chat = db.chat_of(p["pid"])
+    db.ex("update participants set kicked=1, step='idle' where pid=?", p["pid"])
+    db.ex("update cards set public=0 where pid=?", p["pid"])
+    db.ex("delete from stances where pid=?", p["pid"])
+    if chat is not None:
+        await send(chat, KICKED_TEXT)
+    await send(cid, f"{p['nick']} исключён: его карточки скрыты, голос на карте позиций снят.")
+
+
+async def a_strikes(cid, arg):
+    rows = db.q("select nick, strikes, kicked from participants where strikes>0 order by strikes desc")
+    await send(cid, "\n".join(f"{r['nick']}: {r['strikes']}" + (" (исключён)" if r["kicked"] else "") for r in rows)
+               or "Нарушений нет.")
+
+
 async def a_purge_links(cid, arg):
     if arg != "да":
         await send(cid, "Это сотрёт связь ответов с аккаунтами Telegram, писать участникам станет нельзя. "
@@ -630,10 +680,11 @@ async def a_purge_links(cid, arg):
 async def a_help(cid, arg):
     await send(cid, "/invite N — ссылки-приглашения\n/open N, /close N — раунды\n/remind — напомнить\n"
                     "/status — кто где\n/build_positions — после 1 раунда\n/build_options — после 4\n"
-                    "/build_summary — после 5\n/results — цифры\n/purge_links да — в конце теста")
+                    "/build_summary — после 5\n/results — цифры\n/strikes — нарушения\n/kick ник — исключить\n"
+                    "/purge_links да — в конце теста")
 
 
 ADMIN = {"/invite": a_invite, "/open": a_open, "/close": a_close, "/remind": a_remind, "/status": a_status,
          "/build_positions": a_build_positions, "/build_options": a_build_options,
-         "/build_summary": a_build_summary, "/results": a_results, "/purge_links": a_purge_links,
+         "/build_summary": a_build_summary, "/results": a_results, "/purge_links": a_purge_links, "/kick": a_kick, "/strikes": a_strikes,
          "/admin": a_help}

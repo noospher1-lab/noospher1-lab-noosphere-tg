@@ -35,6 +35,8 @@ def env(tmp_path, monkeypatch):
 
     async def talk(question, history, clarified, context=""):
         people = [h for h in history if h["role"] == "person"]
+        if "дурак" in people[-1]["text"]:
+            return {"action": "rules", "text": "Давай без оскорблений."}
         if "техническ" in people[-1]["text"]:
             return {"action": "tech", "text": "заготовка"}
         if clarified == 0 and len(people) == 1:
@@ -211,6 +213,26 @@ def test_full_flow(env):
 
     msg(bot, ADMIN, "/results")
     assert "сменили позицию: 1" in last(sent, ADMIN)[1]
+
+    # нарушения: напоминание, предупреждение с сигналом организатору, исключение
+    msg(bot, ADMIN, "/invite 1")
+    code = last(sent, ADMIN)[1].split("start=")[1].strip()
+    D = 14
+    msg(bot, D, f"/start {code}")
+    btn(bot, D, "agree")
+    nick = db.by_chat(D)["nick"]
+    msg(bot, D, "да")  # открыт раунд 6, первый вопрос
+    msg(bot, D, "все дураки")
+    assert last(sent, D)[1] == "Давай без оскорблений."
+    msg(bot, D, "ну дураки же")
+    assert "исключит" in last(sent, D)[1]
+    assert f"/kick {nick}" in last(sent, ADMIN)[1]
+    assert not db.q("select 1 from cards where pid=?", db.by_chat(D)["pid"])
+    msg(bot, ADMIN, f"/kick {nick}")
+    assert "исключён" in last(sent, D)[1]
+    msg(bot, D, "а я ещё скажу")
+    assert "исключён" in last(sent, D)[1]
+    assert db.by_chat(D)["pid"] not in db.active_pids()
 
     # /forget стирает всё
     pid = db.by_chat(A)["pid"]
