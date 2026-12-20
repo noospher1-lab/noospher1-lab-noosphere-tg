@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, config, db, embed, hub, links, mapper, placement, regions, settings, tg
+from . import ai, auth, config, db, dialog, dialog_db, embed, hub, links, mapper, placement, regions, settings, tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("noo")
@@ -32,6 +32,7 @@ def make_bot():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await db.init(config.DB_PATH)
+    await dialog_db.init()
     state["queue"] = asyncio.Queue()
     tasks = [asyncio.create_task(update_consumer())]
     bot = make_bot()
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+app.include_router(dialog.router)
 
 
 async def setup_bot(bot):
@@ -80,6 +82,14 @@ async def setup_bot(bot):
             {"command": "start", "description": "Подключить карту к группе"},
             {"command": "privacy", "description": "Как писать безопаснее"},
         ])
+        for admin in config.ADMIN_IDS:
+            await bot.call("setMyCommands", scope={"type": "chat", "chat_id": admin}, commands=[
+                {"command": "dialogs", "description": "Обсуждения с фасилитатором"},
+                {"command": "new", "description": "Новое: /new Заголовок | Вопрос | Вводный текст"},
+                {"command": "round", "description": "Закрыть раунд: /round N"},
+                {"command": "dhelp", "description": "Все команды обсуждений"},
+                {"command": "start", "description": "Подключить карту к группе"},
+            ])
     except tg.TgError:
         log.warning("не удалось задать команды", exc_info=True)
 
@@ -282,7 +292,17 @@ async def on_membership(upd: dict):
         await send(chat["id"], "Теперь я вижу все сообщения и вывожу их на карту.", markup=map_button(chat["id"]))
 
 
+async def dialog_send(cid: int, text: str, markup: dict | None = None, html: bool = False):
+    try:
+        await state["bot"].call("sendMessage", chat_id=cid, text=text, reply_markup=markup,
+                                parse_mode="HTML" if html else None, link_preview_options={"is_disabled": True})
+    except tg.TgError:
+        log.warning("sendMessage в %s не прошёл", cid, exc_info=True)
+
+
 async def on_private(msg: dict):
+    if await dialog.handle_private(msg, state["bot"], state["me"], dialog_send):
+        return
     text = msg.get("text") or ""
     if text.startswith("/privacy"):
         await send(msg["chat"]["id"], PRIVACY_TEXT)
@@ -790,4 +810,5 @@ async def api_settings(request: Request, x_init_data: str | None = Header(None),
 
 @app.get("/healthz")
 async def healthz():
-    return {"ok": True, "bot": bool(state["bot"]), "ai": ai.enabled(), "embed": embed.status()}
+    return {"ok": True, "bot": bool(state["bot"]), "ai": ai.enabled(), "embed": embed.status(),
+            "voice": dialog.voice.status()}

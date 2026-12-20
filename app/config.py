@@ -52,3 +52,30 @@ PROMOTE_REPLIES = int(_env("PROMOTE_REPLIES", "3"))  # столько ответ
 # --- регионы ---
 REGION_MIN = int(_env("REGION_MIN", "5"))          # регион с меньшим числом людей не показываем
 REGION_LOCK_DAYS = int(_env("REGION_LOCK_DAYS", "365"))  # менять регион не чаще раза в N дней
+
+# --- обсуждение с фасилитатором (app/dialog.py) ---
+# Фасилитатор говорит с людьми о трудном — нужна сильная модель.
+MODEL_FACIL = _env("MODEL_FACIL", "claude-opus-5-5")
+# Telegram ID организаторов через запятую: только они создают обсуждения и ведут раунды.
+ADMIN_IDS = {int(x) for x in _env("ADMIN_IDS").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
+# Короткое имя второго мини-приложения из @BotFather (/newapp, URL .../dialog).
+DIALOG_APP_SHORT_NAME = _env("DIALOG_APP_SHORT_NAME", "dialog")
+# Лимиты на участника за раунд: защита бюджета и от флуда.
+DIALOG_TURNS_PER_ROUND = int(_env("DIALOG_TURNS_PER_ROUND", "40"))
+DIALOG_CHECKS_PER_ROUND = int(_env("DIALOG_CHECKS_PER_ROUND", "60"))
+# Голос: расшифровка на этом же сервере (faster-whisper), запись наружу не уходит
+# и на диск не пишется. off — кнопка микрофона не показывается.
+VOICE = _env("VOICE", "on") == "on"
+WHISPER_MODEL = _env("WHISPER_MODEL", "small")      # tiny | base | small | medium
+WHISPER_THREADS = int(_env("WHISPER_THREADS", "4"))
+VOICE_MAX_BYTES = int(_env("VOICE_MAX_BYTES", str(8 * 1024 * 1024)))
+VOICE_MAX_SECONDS = int(_env("VOICE_MAX_SECONDS", "240"))
+
+
+def dialog_secret() -> bytes:
+    """Секрет для хэша Telegram ID в отметке о выдаче пропуска. Если не задан явно —
+    выводится из токена. Хэш нужен только чтобы не выдать второй пропуск."""
+    explicit = _env("DIALOG_SECRET")
+    if explicit:
+        return explicit.encode()
+    return hmac.new(BOT_TOKEN.encode(), b"noo-dialog", hashlib.sha256).digest()

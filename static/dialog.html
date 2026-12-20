@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Обсуждение</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="/static/dialog.css">
+</head>
+<body>
+<header id="top">
+  <div class="who"><span class="nick" id="nick"></span><span class="round" id="roundBadge" hidden></span></div>
+  <button type="button" class="ghost" id="mapBtn" hidden>Карта</button>
+</header>
+
+<!-- вход -->
+<section id="welcome" class="screen" hidden>
+  <h1 id="wTitle"></h1>
+  <p class="question" id="wQuestion"></p>
+  <p class="intro" id="wIntro"></p>
+  <div class="note">
+    <strong>Как устроена анонимность</strong>
+    <p>Вы получаете пропуск через Telegram, но сервер подписывает его вслепую и не может связать с вашим аккаунтом. Дальше все ответы идут только с пропуском. Telegram видит, что вы открыли приложение, но не видит, что вы пишете.</p>
+    <p>Ответы обрабатывает ИИ: он помогает сформулировать мысль, но не знает, кто вы.</p>
+    <p>Не называйте себя, точные места и всё, по чему вас можно узнать.</p>
+  </div>
+  <label class="field" id="codeField" hidden>
+    <span>Код приглашения</span>
+    <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX">
+  </label>
+  <button type="button" class="primary" id="getPass">Получить анонимный пропуск</button>
+  <button type="button" class="link" id="haveBackup">У меня есть резервный код</button>
+  <div id="restoreBox" hidden>
+    <label class="field"><span>Резервный код</span><textarea id="restoreCode" rows="3" spellcheck="false"></textarea></label>
+    <button type="button" class="secondary" id="restoreBtn">Войти по коду</button>
+  </div>
+</section>
+
+<!-- резервный код -->
+<section id="backup" class="screen" hidden>
+  <h1>Сохраните резервный код</h1>
+  <p>Это ваш пропуск. Он хранится только на этом устройстве. Если удалить Telegram или сменить телефон, войти обратно можно только с этим кодом: второй пропуск выдать нельзя.</p>
+  <div class="codebox" id="backupCode"></div>
+  <button type="button" class="secondary" id="copyBackup">Скопировать</button>
+  <button type="button" class="primary" id="backupDone">Я сохранил(а), дальше</button>
+</section>
+
+<!-- главная -->
+<section id="home" class="screen" hidden>
+  <div id="homeHead"></div>
+  <div class="block" id="proposalsBlock" hidden><h2>Подтвердите</h2><div id="proposals"></div></div>
+  <div class="block"><h2>Ваша позиция</h2><div id="myPosition"></div></div>
+  <div class="block" id="queueBlock" hidden><h2>Позиции других</h2><div id="queueInfo"></div></div>
+  <div class="block" id="roundsBlock" hidden><h2>Опубликованные карты</h2><div id="rounds" class="chips"></div></div>
+  <button type="button" class="link small" id="showBackup">Показать резервный код</button>
+</section>
+
+<!-- разговор с фасилитатором -->
+<section id="chat" class="screen chatscreen" hidden>
+  <div class="qline" id="chatQuestion"></div>
+  <div class="messages" id="messages" aria-live="polite"></div>
+  <div class="composer">
+    <button type="button" class="formulate" id="formulate" hidden>Сформулировать мою позицию</button>
+    <div class="inputrow">
+      <textarea id="chatInput" rows="1" placeholder="Напишите или скажите голосом"></textarea>
+      <button type="button" class="mic" id="chatMic" aria-label="Сказать голосом" hidden></button>
+      <button type="button" class="send" id="chatSend" aria-label="Отправить"></button>
+    </div>
+  </div>
+</section>
+
+<!-- как я вас понял -->
+<section id="summary" class="screen" hidden>
+  <h1>Как я вас понял</h1>
+  <p class="hint">Так вашу позицию увидят другие. Без вашего подтверждения она никуда не пойдёт.</p>
+  <ol class="theses" id="sumTheses"></ol>
+  <div id="sumEdit" hidden></div>
+  <button type="button" class="primary" id="sumYes">Да, меня поняли верно</button>
+  <button type="button" class="secondary" id="sumFix">Поправить словами</button>
+  <button type="button" class="secondary" id="sumHand">Исправить вручную</button>
+  <div id="fixBox" hidden>
+    <label class="field"><span>Что понято неверно?</span>
+      <div class="inputrow"><textarea id="fixInput" rows="2"></textarea><button type="button" class="mic" id="fixMic" aria-label="Сказать голосом" hidden></button></div>
+    </label>
+    <button type="button" class="primary" id="fixSend">Переформулировать</button>
+  </div>
+  <button type="button" class="link" id="sumBack">Вернуться к разговору</button>
+</section>
+
+<!-- чужая карточка -->
+<section id="card" class="screen" hidden>
+  <div class="progress" id="cardProgress"></div>
+  <article class="pcard" id="cardBody"></article>
+  <div id="stepPara">
+    <h2>Перескажите своими словами</h2>
+    <p class="hint">Как вы поняли эту позицию? Соглашаться не нужно, важно понять. Потом вы ответите.</p>
+    <div class="inputrow"><textarea id="paraInput" rows="3"></textarea><button type="button" class="mic" id="paraMic" aria-label="Сказать голосом" hidden></button></div>
+    <button type="button" class="primary" id="paraSend">Проверить</button>
+  </div>
+  <div id="paraResult" hidden></div>
+  <div id="stepReply" hidden>
+    <h2>Ваш ответ</h2>
+    <div class="seg" id="stance" role="radiogroup">
+      <button type="button" role="radio" data-v="agree" aria-checked="false">Согласен</button>
+      <button type="button" role="radio" data-v="partly" aria-checked="false">Частично</button>
+      <button type="button" role="radio" data-v="disagree" aria-checked="false">Не согласен</button>
+    </div>
+    <div class="inputrow"><textarea id="replyInput" rows="3" placeholder="Почему? Что важно добавить?"></textarea><button type="button" class="mic" id="replyMic" aria-label="Сказать голосом" hidden></button></div>
+    <button type="button" class="primary" id="replySend">Ответить</button>
+  </div>
+  <button type="button" class="link" id="cardSkip">Пропустить пока</button>
+</section>
+
+<!-- опубликованная карта -->
+<section id="map" class="screen" hidden>
+  <div class="chips" id="mapRounds"></div>
+  <div id="mapBody"></div>
+</section>
+
+<!-- готово -->
+<section id="done" class="screen" hidden>
+  <h1 id="doneTitle"></h1>
+  <p id="doneText"></p>
+  <button type="button" class="primary" id="doneHome">На главную</button>
+</section>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
+<script src="/static/dialog.js"></script>
+</body>
+</html>

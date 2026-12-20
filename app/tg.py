@@ -23,5 +23,14 @@ class Bot:
             raise TgError(data.get("description", "unknown error"), data.get("error_code"))
         return data["result"]
 
+    async def send_document(self, chat_id: int, filename: str, data: bytes, caption: str = ""):
+        r = await self._client.post(self._base + "sendDocument",
+                                    data={"chat_id": str(chat_id), "caption": caption},
+                                    files={"document": (filename, data, "application/json")})
+        out = r.json()
+        if not out.get("ok"):
+            raise TgError(out.get("description", "unknown error"), out.get("error_code"))
+        return out["result"]
+
     async def close(self):
         await self._client.aclose()
