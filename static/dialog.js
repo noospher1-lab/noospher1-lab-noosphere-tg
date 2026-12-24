@@ -283,6 +283,7 @@ function cardView(c, opts = {}) {
 
 function renderHome() {
   const m = S.me;
+  S.history = m.turns;
   $("nick").textContent = m.nick;
   $("roundBadge").hidden = false;
   $("roundBadge").textContent = m.status === "closed" ? "завершено" : `раунд ${m.round}`;
@@ -300,8 +301,8 @@ function renderHome() {
     const card = cardView(c, { tag: "Вашу позицию отнесли сюда" });
     card.append(el("p", { class: "hint" }, "Это ваша позиция? Если нет, она останется отдельной карточкой."),
       el("div", { class: "acts" },
-        el("button", { class: "primary", type: "button", onclick: () => answerProposal(c.id, true) }, "Да, это моя"),
-        el("button", { class: "secondary", type: "button", onclick: () => answerProposal(c.id, false) }, "Нет, отдельно")));
+        el("button", { class: "primary", type: "button", onclick: e => answerProposal(c, true, e) }, "Да, это моя"),
+        el("button", { class: "secondary", type: "button", onclick: e => answerProposal(c, false, e) }, "Нет, отдельно")));
     pb.append(card);
   }
 
@@ -342,9 +343,30 @@ function renderHome() {
   show("home");
 }
 
-async function answerProposal(cid, accept) {
-  try { await api("/link", { method: "POST", body: { card_id: cid, accept } }); haptic("success"); await loadHome(); }
-  catch (e) { toast(e.message); }
+/** Карточки последней опубликованной карты. Не загрузились — показываем без них. */
+async function freshCards() {
+  try {
+    mapData = await api("/map");
+    const r = mapData.rounds;
+    return r.length ? r[r.length - 1].data.cards : [];
+  } catch (e) { return []; }
+}
+
+async function answerProposal(c, accept, ev) {
+  const rect = ev.currentTarget.closest(".pcard").getBoundingClientRect();
+  const theses = accept ? c.theses : S.me.statement.theses;
+  busy("Сохраняю…");
+  let cards;
+  try {
+    await api("/link", { method: "POST", body: { card_id: c.id, accept } });
+    cards = await freshCards();
+  } catch (e) { toast(e.message); return; }
+  finally { busy(""); }
+  Fly.play(accept
+    ? { theses, cards, target: c, fromRect: rect, title: "Вы в этой позиции",
+        text: "Вы подтвердили, что она ваша. Число на общей карте обновится, когда раунд закроется." }
+    : { theses, cards, fromRect: rect, title: "Ваша позиция отдельно",
+        text: "Она стоит своей карточкой. На общей карте появится, когда раунд закроется." });
 }
 
 // --- разговор --------------------------------------------------------------------
@@ -432,16 +454,16 @@ async function confirmSummary() {
     body.theses = theses;
   }
   busy("Сохраняю…");
+  let cards;
   try {
     await api("/confirm", { method: "POST", body });
-    haptic("success");
-    $("doneTitle").textContent = "Позиция сохранена";
-    $("doneText").textContent = S.me.round > 1
-      ? "Она встанет на карту, когда раунд закроется. А пока можно ответить на позиции других."
-      : "Когда раунд закроется, похожие позиции соберутся в карточки и появится карта. Загляните сюда после закрытия раунда.";
-    show("done");
-  } catch (e) { toast(e.message); }
+    cards = await freshCards();
+  } catch (e) { toast(e.message); return; }
   finally { busy(""); }
+  Fly.play({ theses: body.theses || currentDraft.theses, turns: S.history, cards, waiting: true, title: "Позиция сохранена",
+    text: S.me.round > 1
+      ? "Она встанет на карту, когда раунд закроется. А пока можно ответить на позиции других."
+      : "Когда раунд закроется, похожие позиции соберутся в карточки и появится карта. Загляните сюда после закрытия раунда." });
 }
 
 // --- чужие карточки ----------------------------------------------------------------
@@ -606,6 +628,8 @@ function wire() {
     document.querySelectorAll("#stance button").forEach(x => x.setAttribute("aria-checked", String(x === b)));
   }));
   $("doneHome").onclick = loadHome;
+  $("flyHome").onclick = loadHome;
+  $("flyBox").onclick = Fly.skip;
   ["chatInput", "paraInput", "replyInput", "fixInput"].forEach(id => autosize($(id)));
   wireMic("chatMic", "chatInput"); wireMic("paraMic", "paraInput");
   wireMic("replyMic", "replyInput"); wireMic("fixMic", "fixInput");

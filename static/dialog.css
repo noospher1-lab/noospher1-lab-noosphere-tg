@@ -118,6 +118,32 @@ input:focus, textarea:focus { border-color: var(--btn); }
 #stepPara, #stepReply { display: flex; flex-direction: column; gap: 10px; }
 #stepPara h2, #stepReply h2 { margin: 6px 0 0; }
 
+/* мысль уходит из разговора на карту */
+#fly { overflow: hidden; gap: 8px; }
+#flyBox { position: relative; flex: 1; min-height: 0; }
+#flyFoot { flex: none; display: flex; flex-direction: column; gap: 10px; }
+#flySrc { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 12px; pointer-events: none; }
+#flySrc .hit { transition: background .4s; border-radius: 5px; padding: 1px 0; }
+#flySrc .lit .hit { background: color-mix(in srgb, var(--btn-fg) 34%, transparent); }
+#flyCard { position: absolute; left: 0; right: 0; top: 50%; translate: 0 -50%; overflow: hidden; pointer-events: none; }
+#flyCard ul { gap: 9px; }
+#flyCard li { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+#flyCard li::before { content: ""; float: left; width: 6px; height: 6px; border-radius: 50%; background: var(--btn); margin: 9px 9px 0 0; }
+#flyCard ul { padding: 0; list-style: none; }
+#flyStage { position: absolute; inset: 0; pointer-events: none; }
+.forbit { position: absolute; left: 50%; top: 49%; width: 170px; height: 170px; translate: -50% -50%; border: 1px solid var(--sep); border-radius: 50%; }
+.forbit.two { width: 300px; height: 300px; opacity: .6; }
+.fnode { position: absolute; width: 104px; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; gap: 5px; text-align: center; }
+.fnode i { width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; flex: none; font: 600 14px/1 inherit; font-style: normal;
+           background: color-mix(in srgb, var(--btn) 22%, var(--bg)); color: var(--fg); font-variant-numeric: tabular-nums; }
+.fnode span { font-size: 12px; line-height: 1.25; color: var(--hint); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; background: var(--bg); }
+.fnode.own i { width: 54px; height: 54px; background: var(--btn); color: var(--btn-fg); }
+.fnode.own.waits i { background: color-mix(in srgb, var(--btn) 14%, var(--bg)); color: var(--link); border: 2px dashed var(--btn); }
+.fnode.own span, .fnode.big span { color: var(--fg); }
+.fnode.big { width: 150px; } .fnode.big i { width: 84px; height: 84px; font-size: 22px; background: var(--btn); color: var(--btn-fg); }
+.fplus { position: absolute; left: calc(50% + 24px); top: -8px; background: var(--ok); color: #fff; border-radius: 999px; padding: 3px 10px; font-size: 15px; box-shadow: 0 0 0 3px var(--bg); }
+.fring { position: absolute; left: 50%; top: 49%; width: 60px; height: 60px; border: 2px solid var(--btn); border-radius: 50%; }
+
 .toast { position: fixed; left: 16px; right: 16px; bottom: calc(18px + env(safe-area-inset-bottom, 0)); background: var(--fg); color: var(--bg);
          border-radius: 12px; padding: 11px 14px; font-size: 14px; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
 .busy { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 70%, transparent); display: flex; flex-direction: column;
