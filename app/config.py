@@ -56,6 +56,9 @@ REGION_LOCK_DAYS = int(_env("REGION_LOCK_DAYS", "365"))  # менять реги
 # --- обсуждение с фасилитатором (app/dialog.py) ---
 # Фасилитатор говорит с людьми о трудном — нужна сильная модель.
 MODEL_FACIL = _env("MODEL_FACIL", "claude-opus-5-5")
+# Opus 5.5 всегда «думает», и эти токены входят в max_tokens. Запас сверх длины ответа:
+# без него ответ обрывается на середине. Платим только за то, что реально потрачено.
+FACIL_THINK_RESERVE = int(_env("FACIL_THINK_RESERVE", "8000"))
 # Telegram ID организаторов через запятую: только они создают обсуждения и ведут раунды.
 ADMIN_IDS = {int(x) for x in _env("ADMIN_IDS").replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 # Короткое имя второго мини-приложения из @BotFather (/newapp, URL .../dialog).

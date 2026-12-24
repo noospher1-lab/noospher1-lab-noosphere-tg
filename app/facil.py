@@ -40,10 +40,21 @@ def _parse_json(text: str) -> dict:
 
 
 async def _ask(system: str, messages: list[dict], max_tokens: int, model: str | None = None) -> dict:
-    resp = await _get_client().messages.create(
-        model=model or config.MODEL_FACIL, max_tokens=max_tokens, system=system, messages=messages)
-    text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
-    return _parse_json(text)
+    """max_tokens — длина самого ответа; запас на размышление добавляется сверху.
+    Оборванный или нечитаемый ответ запрашивается ещё один раз."""
+    last: Exception | None = None
+    for attempt in range(2):
+        resp = await _get_client().messages.create(
+            model=model or config.MODEL_FACIL, max_tokens=max_tokens + config.FACIL_THINK_RESERVE,
+            system=system, messages=messages)
+        text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
+        try:
+            return _parse_json(text)
+        except ValueError as e:  # JSONDecodeError — тоже ValueError
+            last = e
+            log.warning("нечитаемый ответ ИИ (попытка %s, stop_reason=%s)", attempt + 1,
+                        getattr(resp, "stop_reason", None))
+    raise last
 
 
 def _data(payload: dict) -> list[dict]:
