@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, config, db, dialog, dialog_db, embed, hub, links, mapper, placement, regions, settings, tg
+from . import ai, auth, chat, config, db, dialog, dialog_db, embed, hub, links, mapper, placement, regions, settings, tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("noo")
@@ -33,6 +33,7 @@ def make_bot():
 async def lifespan(app: FastAPI):
     await db.init(config.DB_PATH)
     await dialog_db.init()
+    await chat.init()
     state["queue"] = asyncio.Queue()
     tasks = [asyncio.create_task(update_consumer())]
     bot = make_bot()
@@ -59,6 +60,7 @@ async def lifespan(app: FastAPI):
     finally:
         for t in tasks:
             t.cancel()
+        await chat.stop()
         if bot:
             await bot.close()
         await db.close()
@@ -67,6 +69,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 app.include_router(dialog.router)
+app.include_router(chat.router)
 
 
 async def setup_bot(bot):

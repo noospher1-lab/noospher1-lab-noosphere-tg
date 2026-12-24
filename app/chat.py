@@ -1,0 +1,395 @@
+"""Общий чат обсуждения: люди пишут под никами и видят друг друга, карта растёт рядом.
+
+- Вход тот же, что в обсуждение: слепой пропуск. В чате виден только ник.
+- Перед отправкой быстрая модель смотрит, не выдаёт ли человек себя и нет ли
+  личного оскорбления, и предлагает правку. Решает человек. Мат сам по себе не повод.
+  Проверка не ответила — сообщение уходит без неё: чат важнее.
+- Потом сильная модель раскладывает новые сообщения по карте: ответы на вопрос,
+  доводы за и против, открытые вопросы. Она видит карту и только новое. Сервер
+  принимает от неё только известные id. Числа людей считает база, не модель.
+- Автор может снять свою мысль с карты («меня поняли не так»).
+- Обновления идут длинным опросом: бесплатный туннель Cloudflare поток (SSE) не пропускает.
+- Время сообщения хранится с точностью до часа, участникам не показывается.
+"""
+
+import asyncio
+import json
+import logging
+import time
+
+from fastapi import APIRouter, Header, HTTPException, Request
+
+from . import config, dialog, dialog_db as ddb, facil
+
+log = logging.getLogger("noo.chat")
+router = APIRouter()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS d_chat (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    dialog_id  INTEGER NOT NULL,
+    pid        TEXT NOT NULL,
+    parent_id  INTEGER,
+    text       TEXT NOT NULL,
+    via_ai     INTEGER NOT NULL DEFAULT 0,        -- позиция, сформулированная с фасилитатором
+    state      TEXT NOT NULL DEFAULT 'pending',   -- pending | linked | ignored | detached | hidden
+    hour       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS d_chat_d ON d_chat (dialog_id, id);
+CREATE TABLE IF NOT EXISTS d_chat_els (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    dialog_id  INTEGER NOT NULL,
+    type       TEXT NOT NULL,                     -- position | argument | question
+    parent_id  INTEGER,                           -- довод: к какому ответу
+    side       TEXT,                              -- довод: for | against
+    text       TEXT NOT NULL,
+    active     INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS d_chat_els_d ON d_chat_els (dialog_id);
+CREATE TABLE IF NOT EXISTS d_chat_links (
+    msg_id     INTEGER NOT NULL,
+    el_id      INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, el_id)
+);
+"""
+
+PAGE = 80
+BATCH = 15
+MAX_POSITIONS = 12
+MAX_LEN = 1500
+
+_ver: dict[int, int] = {}
+_wake: dict[int, asyncio.Event] = {}
+_tasks: dict[int, asyncio.Task] = {}
+_recent: dict[str, list[float]] = {}     # частота сообщений участника за минуту
+
+
+async def init():
+    c = ddb._c()
+    await c.executescript(SCHEMA)
+    await c.commit()
+
+
+def _version(did: int) -> int:
+    return _ver.setdefault(did, int(time.time() * 1000))
+
+
+def bump(did: int):
+    _ver[did] = _version(did) + 1
+    ev = _wake.pop(did, None)
+    if ev:
+        ev.set()
+
+
+async def _changed(did: int, seen: int, seconds: float):
+    if _version(did) != seen:
+        return
+    ev = _wake.setdefault(did, asyncio.Event())
+    try:
+        await asyncio.wait_for(ev.wait(), seconds)
+    except asyncio.TimeoutError:
+        pass
+
+
+# --- карта ------------------------------------------------------------------------
+
+async def build_map(did: int) -> dict:
+    """Карта из базы. Сторонники ответа — кто его назвал или привёл довод «за»."""
+    els = await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,))
+    links = await ddb._all("SELECT l.el_id, l.msg_id, m.pid FROM d_chat_links l JOIN d_chat m ON m.id=l.msg_id "
+                           "WHERE m.dialog_id=? ORDER BY l.msg_id", (did,))
+    who: dict[int, set] = {}
+    msgs: dict[int, list] = {}
+    for l in links:
+        who.setdefault(l["el_id"], set()).add(l["pid"])
+        msgs.setdefault(l["el_id"], []).append(l["msg_id"])
+
+    def out(e):
+        return {"id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], [])}
+
+    positions = []
+    for p in (e for e in els if e["type"] == "position"):
+        args = [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and msgs.get(a["id"])]
+        backers = set(who.get(p["id"], ()))
+        for a in args:
+            if a["side"] == "for":
+                backers |= who[a["id"]]
+        if not backers and not args:
+            continue
+        positions.append(dict(out(p), people=len(backers), **{
+            s: sorted((out(a) for a in args if a["side"] == s), key=lambda a: -a["people"]) for s in ("for", "against")}))
+    questions = [out(e) for e in els if e["type"] == "question" and msgs.get(e["id"])]
+    n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden'", (did,))
+    return {"positions": positions, "questions": questions, "people": n["n"]}
+
+
+async def _state(did: int, pid: str, first: int) -> dict:
+    rows = await ddb._all("SELECT id, state FROM d_chat WHERE dialog_id=? AND id>=?", (did, first))
+    els: dict[int, list] = {}
+    for l in await ddb._all("SELECT l.msg_id, l.el_id FROM d_chat_links l JOIN d_chat m ON m.id=l.msg_id "
+                            "WHERE m.dialog_id=? AND m.id>=? ORDER BY l.rowid", (did, first)):
+        els.setdefault(l["msg_id"], []).append(l["el_id"])
+    return {r["id"]: {"s": r["state"], "els": els.get(r["id"], [])} for r in rows}
+
+
+SELECT = ("SELECT m.id, m.pid, m.text, m.state, m.via_ai, p.nick, r.id AS rid, r.text AS rtext, r.state AS rstate, "
+          "rp.nick AS rnick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
+          "LEFT JOIN d_chat r ON r.id=m.parent_id "
+          "LEFT JOIN d_participants rp ON rp.dialog_id=r.dialog_id AND rp.pid=r.pid WHERE m.dialog_id=? ")
+HIDDEN = "Сообщение скрыто организатором."
+
+
+def _msg(r: dict, pid: str) -> dict:
+    return {"id": r["id"], "nick": r["nick"], "mine": r["pid"] == pid, "via_ai": bool(r["via_ai"]),
+            "text": HIDDEN if r["state"] == "hidden" else r["text"],
+            "reply": {"id": r["rid"], "nick": r["rnick"],
+                      "text": HIDDEN if r["rstate"] == "hidden" else r["rtext"][:140]} if r["rid"] else None}
+
+
+# --- запросы ------------------------------------------------------------------------
+
+async def _enter(dialog_id: int, x_pass: str | None) -> tuple[dict, dict]:
+    d = await dialog._dialog(dialog_id)
+    p = await dialog._me(d, x_pass)
+    if d["mode"] != "chat":
+        raise HTTPException(409, "В этом обсуждении нет общего чата.")
+    return d, p
+
+
+@router.get("/api/d/{dialog_id}/chat")
+async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, v: int = 0,
+               x_pass: str | None = Header(None)):
+    """Без параметров — последние сообщения и карта. after+v — ждать нового. before — более ранние."""
+    d, p = await _enter(dialog_id, x_pass)
+    if before:
+        rows = await ddb._all(SELECT + "AND m.id<? ORDER BY m.id DESC LIMIT ?", (dialog_id, before, PAGE))
+        rows.reverse()
+        return {"msgs": [_msg(r, p["pid"]) for r in rows], "older": len(rows) == PAGE,
+                "states": await _state(dialog_id, p["pid"], rows[0]["id"] if rows else before)}
+    if v:
+        await _changed(dialog_id, v, config.CHAT_WAIT)
+        d = await dialog._dialog(dialog_id)
+        ver = _version(dialog_id)
+        rows = await ddb._all(SELECT + "AND m.id>? ORDER BY m.id LIMIT 500", (dialog_id, after))
+        if ver == v and not rows:
+            return {"v": v, "same": True}
+    else:
+        ver = _version(dialog_id)
+        rows = await ddb._all(SELECT + "ORDER BY m.id DESC LIMIT ?", (dialog_id, PAGE))
+        rows.reverse()
+        first = rows[0]["id"] if rows else 0
+        if d["status"] != "closed" and any(r["state"] == "pending" for r in rows):
+            kick(dialog_id)      # остались неразобранные, например после перезапуска
+    return {"v": ver, "msgs": [_msg(r, p["pid"]) for r in rows], "older": not v and len(rows) == PAGE,
+            "states": await _state(dialog_id, p["pid"], first), "map": await build_map(dialog_id),
+            "nick": p["nick"], "closed": d["status"] == "closed"}
+
+
+async def _limit(did: int, pid: str):
+    now = time.time()
+    xs = [t for t in _recent.get(pid, []) if now - t < 60]
+    if len(xs) >= config.CHAT_PER_MINUTE:
+        raise HTTPException(429, "Слишком часто. Подождите минуту.")
+    n = await ddb._one("SELECT COUNT(*) AS n FROM d_chat WHERE dialog_id=? AND pid=? AND hour=?",
+                       (did, pid, int(now) // 3600))
+    if n["n"] >= config.CHAT_PER_HOUR:
+        raise HTTPException(429, "На этот час сообщений достаточно. Почитайте, что пишут другие.")
+    _recent[pid] = xs + [now]
+
+
+async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False) -> int:
+    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, text, via_ai, hour) VALUES (?,?,?,?,?,?)",
+                         (did, pid, parent, text, int(via_ai), int(time.time()) // 3600))
+    bump(did)
+    kick(did)
+    return mid
+
+
+@router.post("/api/d/{dialog_id}/chat")
+async def send(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b = await dialog._body(request)
+    text = dialog._text(b, "text", MAX_LEN)
+    parent = b.get("parent_id")
+    if parent is not None and not (isinstance(parent, int) and await ddb._one(
+            "SELECT 1 FROM d_chat WHERE id=? AND dialog_id=?", (parent, dialog_id))):
+        raise HTTPException(400, "Сообщение, на которое вы отвечаете, не найдено.")
+    await _limit(dialog_id, p["pid"])
+    if b.get("force") is not True and facil.enabled():
+        try:
+            held = await asyncio.wait_for(facil.check_message(text), config.CHAT_CHECK_TIMEOUT)
+        except Exception as e:
+            log.warning("проверка перед отправкой не ответила: %s", type(e).__name__)
+            held = None
+        if held:
+            return {"held": held}
+    return {"id": await post(dialog_id, p["pid"], text, parent)}
+
+
+@router.post("/api/d/{dialog_id}/chat/detach")
+async def detach(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """«Меня поняли не так»: автор снимает своё сообщение с карты. Само сообщение остаётся в чате."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    mid = (await dialog._body(request)).get("id")
+    m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=?", (mid, dialog_id)) if isinstance(mid, int) else None
+    if not m or m["pid"] != p["pid"]:
+        raise HTTPException(403, "Снять с карты можно только своё сообщение.")
+    await _off_map(m["id"], "detached")
+    bump(dialog_id)
+    return {"ok": True}
+
+
+async def _off_map(mid: int, state: str):
+    await ddb._run("DELETE FROM d_chat_links WHERE msg_id=?", (mid,))
+    await ddb._run("UPDATE d_chat SET state=? WHERE id=?", (state, mid))
+
+
+async def hide(did: int, mid: int) -> bool:
+    if not await ddb._one("SELECT 1 FROM d_chat WHERE id=? AND dialog_id=?", (mid, did)):
+        return False
+    await _off_map(mid, "hidden")
+    bump(did)
+    return True
+
+
+async def export(did: int) -> dict:
+    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.text, m.via_ai, m.state FROM d_chat m "
+                                       "JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
+                                       "WHERE m.dialog_id=? ORDER BY m.id", (did,)),
+            "map": await build_map(did)}
+
+
+# --- раскладка по карте ----------------------------------------------------------------
+
+def kick(did: int):
+    t = _tasks.get(did)
+    if facil.enabled() and (t is None or t.done()):
+        _tasks[did] = asyncio.create_task(_work(did))
+
+
+async def _work(did: int):
+    fails = 0
+    while True:
+        await asyncio.sleep(config.CHAT_DEBOUNCE)      # собрать соседние сообщения в один вызов
+        try:
+            if not await map_pass(did):
+                return
+            fails = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            fails += 1
+            log.warning("раскладка чата %s не удалась (%s)", did, fails, exc_info=True)
+            if fails >= 4:
+                return      # повторится со следующим сообщением или при открытии чата
+            await asyncio.sleep(10 * fails)
+
+
+async def map_pass(did: int) -> bool:
+    """Разложить очередную порцию. False — раскладывать нечего."""
+    new = await ddb._all("SELECT * FROM d_chat WHERE dialog_id=? AND state='pending' ORDER BY id LIMIT ?", (did, BATCH))
+    if not new:
+        return False
+    d = await ddb.get_dialog(did)
+    els = {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,))}
+    alias: dict[str, str] = {}
+
+    def who(pid):
+        return alias.setdefault(pid, f"У{len(alias) + 1}")
+
+    before = await ddb._all("SELECT id, pid, text FROM d_chat WHERE dialog_id=? AND id<? AND state<>'hidden' "
+                            "ORDER BY id DESC LIMIT 10", (did, new[0]["id"]))
+    items = []
+    for m in new:
+        reply = None
+        if m["parent_id"]:
+            r = await ddb._one("SELECT id, pid, text FROM d_chat WHERE id=?", (m["parent_id"],))
+            on = await ddb._all("SELECT el_id FROM d_chat_links WHERE msg_id=?", (m["parent_id"],))
+            reply = {"id": r["id"], "who": who(r["pid"]), "text": r["text"][:400], "elements": [x["el_id"] for x in on]}
+        items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, "text": m["text"]})
+    data = await facil.place_messages({
+        "question": d["question"],
+        "map": [{"id": e["id"], "type": e["type"], "text": e["text"],
+                 **({"position": e["parent_id"], "side": e["side"]} if e["type"] == "argument" else {})}
+                for e in els.values()],
+        "context": [{"who": who(m["pid"]), "text": m["text"][:300]} for m in reversed(before)],
+        "new": items})
+    await _apply(did, els, new, data)
+    bump(did)
+    return True
+
+
+async def _apply(did: int, els: dict, new: list[dict], data: dict):
+    refs: dict[str, int] = {}
+
+    def el(x, type_=None):
+        e = els.get(refs.get(x) if isinstance(x, str) else x if isinstance(x, int) else None)
+        return e if e and (type_ is None or e["type"] == type_) else None
+
+    async def add(type_, text, parent=None, side=None):
+        text = " ".join(str(text or "").split())[:160]
+        if not text:
+            return None
+        same = next((e for e in els.values() if e["type"] == type_ and e["parent_id"] == parent and
+                     e["side"] == side and e["text"].lower() == text.lower()), None)
+        if same:
+            return same["id"]
+        eid = await ddb._run("INSERT INTO d_chat_els (dialog_id, type, parent_id, side, text) VALUES (?,?,?,?,?)",
+                             (did, type_, parent, side, text))
+        els[eid] = {"id": eid, "type": type_, "parent_id": parent, "side": side, "text": text}
+        return eid
+
+    places: dict[int, list] = {}
+    for it in data.get("messages") if isinstance(data.get("messages"), list) else []:
+        if isinstance(it, dict) and isinstance(it.get("id"), int) and isinstance(it.get("places"), list):
+            places[it["id"]] = [x for x in it["places"] if isinstance(x, dict)][:3]
+    for m in new:
+        got = []
+        for x in places.get(m["id"], []):
+            eid, kind = None, x.get("new")
+            if kind is None:
+                e = el(x.get("element"))
+                eid = e["id"] if e else None
+            elif kind == "position":
+                if sum(e["type"] == "position" for e in els.values()) < MAX_POSITIONS:
+                    eid = await add("position", x.get("text"))
+            elif kind == "argument":
+                p = el(x.get("position"), "position")
+                if p and x.get("side") in ("for", "against"):
+                    eid = await add("argument", x.get("text"), p["id"], x["side"])
+            elif kind == "question":
+                eid = await add("question", x.get("text"))
+            if eid:
+                if isinstance(x.get("ref"), str):
+                    refs[x["ref"]] = eid
+                if eid not in got:
+                    got.append(eid)
+        # пока модель думала, сообщение могли скрыть или снять с карты
+        cur = await ddb._one("SELECT state FROM d_chat WHERE id=?", (m["id"],))
+        if cur["state"] != "pending":
+            continue
+        for eid in got:
+            await ddb._run("INSERT OR IGNORE INTO d_chat_links (msg_id, el_id) VALUES (?,?)", (m["id"], eid))
+        await ddb._run("UPDATE d_chat SET state=? WHERE id=?", ("linked" if got else "ignored", m["id"]))
+    for x in data.get("merge") if isinstance(data.get("merge"), list) else []:
+        a, b = (el(x.get("from")), el(x.get("into"))) if isinstance(x, dict) else (None, None)
+        if not a or not b or a["id"] == b["id"] or a["type"] != b["type"] or \
+                (a["type"] == "argument" and (a["parent_id"], a["side"]) != (b["parent_id"], b["side"])):
+            continue
+        await ddb._run("INSERT OR IGNORE INTO d_chat_links (msg_id, el_id) SELECT msg_id, ? FROM d_chat_links WHERE el_id=?",
+                       (b["id"], a["id"]))
+        await ddb._run("DELETE FROM d_chat_links WHERE el_id=?", (a["id"],))
+        await ddb._run("UPDATE d_chat_els SET parent_id=? WHERE parent_id=?", (b["id"], a["id"]))
+        await ddb._run("UPDATE d_chat_els SET active=0 WHERE id=?", (a["id"],))
+        for e in els.values():
+            if e["parent_id"] == a["id"]:
+                e["parent_id"] = b["id"]
+        els.pop(a["id"])
+
+
+async def stop():
+    for t in _tasks.values():
+        t.cancel()
+    _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS d_dialogs (
     status       TEXT NOT NULL DEFAULT 'draft',   -- draft | open | closed
     round        INTEGER NOT NULL DEFAULT 1,
     access       TEXT NOT NULL DEFAULT 'invite',  -- invite | open
+    mode         TEXT NOT NULL DEFAULT 'rounds',  -- chat: общий чат | rounds: раунды с карточками
     key_pem      TEXT NOT NULL,
     key_n        TEXT NOT NULL,                   -- модуль ключа, десятичной строкой
     created_at   INTEGER NOT NULL
@@ -119,6 +120,8 @@ def _c():
 
 async def init():
     await _c().executescript(SCHEMA)
+    if not any(r["name"] == "mode" for r in await _all("PRAGMA table_info(d_dialogs)")):
+        await _c().execute("ALTER TABLE d_dialogs ADD COLUMN mode TEXT NOT NULL DEFAULT 'rounds'")
     await _c().commit()
 
 
@@ -141,9 +144,10 @@ async def _run(sql, args=()) -> int:
 
 # --- обсуждения ---------------------------------------------------------------
 
-async def create_dialog(title: str, question: str, intro: str, access: str, key_pem: str, key_n: int) -> int:
-    return await _run("INSERT INTO d_dialogs (title, question, intro, access, key_pem, key_n, created_at) "
-                      "VALUES (?,?,?,?,?,?,?)", (title, question, intro, access, key_pem, str(key_n), _now()))
+async def create_dialog(title: str, question: str, intro: str, access: str, key_pem: str, key_n: int,
+                        mode: str = "rounds") -> int:
+    return await _run("INSERT INTO d_dialogs (title, question, intro, access, key_pem, key_n, created_at, mode) "
+                      "VALUES (?,?,?,?,?,?,?,?)", (title, question, intro, access, key_pem, str(key_n), _now(), mode))
 
 
 async def get_dialog(dialog_id: int) -> dict | None:
@@ -151,11 +155,11 @@ async def get_dialog(dialog_id: int) -> dict | None:
 
 
 async def list_dialogs() -> list[dict]:
-    return await _all("SELECT id, title, status, round, access FROM d_dialogs ORDER BY id DESC LIMIT 30")
+    return await _all("SELECT id, title, status, round, access, mode FROM d_dialogs ORDER BY id DESC LIMIT 30")
 
 
 async def set_dialog(dialog_id: int, **fields):
-    keys = [k for k in fields if k in ("status", "round", "intro", "access", "title", "question")]
+    keys = [k for k in fields if k in ("status", "round", "intro", "access", "title", "question", "mode")]
     if keys:
         await _run(f"UPDATE d_dialogs SET {', '.join(k + '=?' for k in keys)} WHERE id=?",
                    (*[fields[k] for k in keys], dialog_id))

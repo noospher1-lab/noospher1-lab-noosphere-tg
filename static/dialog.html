@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=2">
+<link rel="stylesheet" href="/static/dialog.css?v=3">
 </head>
 <body>
 <header id="top">
@@ -49,11 +49,47 @@
 <!-- главная -->
 <section id="home" class="screen" hidden>
   <div id="homeHead"></div>
+  <div class="block" id="talkBlock" hidden>
+    <button type="button" class="primary" id="openTalk">Открыть общий чат</button>
+    <p class="hint">Все пишут под случайными никами. Мысли из чата сразу появляются на карте.</p>
+  </div>
   <div class="block" id="proposalsBlock" hidden><h2>Подтвердите</h2><div id="proposals"></div></div>
-  <div class="block"><h2>Ваша позиция</h2><div id="myPosition"></div></div>
+  <div class="block"><h2 id="posHead">Ваша позиция</h2><div id="myPosition"></div></div>
   <div class="block" id="queueBlock" hidden><h2>Позиции других</h2><div id="queueInfo"></div></div>
   <div class="block" id="roundsBlock" hidden><h2>Опубликованные карты</h2><div id="rounds" class="chips"></div></div>
   <button type="button" class="link small" id="showBackup">Показать резервный код</button>
+</section>
+
+<!-- общий чат -->
+<section id="talk" class="screen" hidden>
+  <div class="talkhead">
+    <div class="qline"><span id="talkQuestion"></span></div>
+    <div class="striphead"><h2>Карта мнений</h2><span id="talkPeople"></span><button type="button" id="talkAll">Открыть карту</button></div>
+    <div id="talkStrip"></div>
+  </div>
+  <div id="talkScroll">
+    <button type="button" class="link small" id="talkOlder" hidden>Показать раньше</button>
+    <div id="talkEmpty" hidden><p>Пока никто не написал. Начните вы: что думаете и почему?</p></div>
+    <div id="talkMsgs" aria-live="polite"></div>
+  </div>
+  <button type="button" id="talkDown" hidden>Новые сообщения ↓</button>
+  <div id="talkOff" hidden>Нет связи. Переподключаюсь…</div>
+  <div class="composer" id="talkComposer">
+    <div id="talkHold" role="alert" hidden></div>
+    <div id="talkReply" hidden><div><b id="talkReplyNick"></b><span id="talkReplyText"></span></div><button type="button" id="talkReplyX" aria-label="Не отвечать">×</button></div>
+    <div class="inputrow">
+      <textarea id="talkInput" rows="1" maxlength="1500" placeholder="Что вы думаете?"></textarea>
+      <button type="button" class="mic" id="talkMic" aria-label="Сказать голосом" hidden></button>
+      <button type="button" class="send" id="talkSend" aria-label="Отправить"></button>
+    </div>
+  </div>
+  <div class="composer hint" id="talkClosed" hidden>Обсуждение завершено. Чат и карта открыты для чтения.</div>
+</section>
+
+<!-- карта чата -->
+<section id="talkmap" class="screen" hidden>
+  <div id="talkmapBody"></div>
+  <button type="button" class="secondary" id="talkmapBack">Вернуться в чат</button>
 </section>
 
 <!-- разговор с фасилитатором -->
@@ -141,7 +177,8 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
-<script src="/static/fly.js?v=2"></script>
-<script src="/static/dialog.js?v=2"></script>
+<script src="/static/fly.js?v=3"></script>
+<script src="/static/chat.js?v=3"></script>
+<script src="/static/dialog.js?v=3"></script>
 </body>
 </html>

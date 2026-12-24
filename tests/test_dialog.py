@@ -132,6 +132,7 @@ def new_dialog(c):
     out = private(c, f"/invites {did} 3")
     codes = re.findall(r"[A-Z0-9]{4}-[A-Z0-9]{4}", out[0]["text"])
     assert len(codes) == 3
+    private(c, f"/mode {did} rounds")
     private(c, f"/open {did}")
     return did, codes
 

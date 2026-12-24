@@ -1,0 +1,197 @@
+"""Общий чат: видимость, раскладка по карте, проверка перед отправкой, права. ИИ подменён."""
+
+import asyncio
+import time
+
+import pytest
+
+from test_dialog import H, client, get_pass, private, wait_round  # noqa: F401
+
+
+@pytest.fixture()
+def chat(client, monkeypatch):  # noqa: F811
+    from app import config, facil
+    monkeypatch.setattr(config, "CHAT_DEBOUNCE", 0.0)
+    monkeypatch.setattr(config, "CHAT_WAIT", 3.0)
+    box = {"place": None, "hold": None, "calls": []}
+
+    async def place(payload):
+        box["calls"].append(payload)
+        return box["place"](payload)
+
+    async def check(text):
+        if isinstance(box["hold"], Exception):
+            raise box["hold"]
+        return box["hold"]
+
+    monkeypatch.setattr(facil, "place_messages", place)
+    monkeypatch.setattr(facil, "check_message", check)
+    box["place"] = lambda p: {"messages": [{"id": m["id"], "places": [{"new": "position", "text": m["text"]}]} for m in p["new"]]}
+    private(client, "/new Т | Вопрос?")
+    private(client, "/access 1 open")
+    private(client, "/open 1")
+    client.box = box
+    client.p = [get_pass(client, 1, u) for u in (101, 102, 103)]
+    return client
+
+
+def say(c, who, text, **kw):
+    return c.post("/api/d/1/chat", json={"text": text, **kw}, headers=H(c.p[who]))
+
+
+def get(c, who=0, q=""):
+    r = c.get("/api/d/1/chat" + q, headers=H(c.p[who]))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def settled(c, who=0):
+    for _ in range(200):
+        s = get(c, who)
+        if all(x["s"] != "pending" for x in s["states"].values()):
+            return s
+        time.sleep(0.02)
+    raise AssertionError("не разложилось")
+
+
+def test_new_dialog_is_chat_and_everyone_sees_messages(chat):
+    assert chat.get("/api/d/1/info").json()["mode"] == "chat"
+    a = say(chat, 0, "Хочу сам").json()["id"]
+    say(chat, 1, "Отвечаю", parent_id=a)
+    s = settled(chat, 2)
+    assert [m["text"] for m in s["msgs"]] == ["Хочу сам", "Отвечаю"]
+    assert s["msgs"][1]["reply"]["text"] == "Хочу сам"
+    assert not any(m["mine"] for m in s["msgs"]) and get(chat, 0)["msgs"][0]["mine"]
+    assert "pid" not in str(s) and chat.p[0].split(".")[0] not in str(s)
+    assert chat.get("/api/d/1/chat").status_code == 401
+
+
+def test_map_counts_people_not_messages(chat):
+    say(chat, 0, "Решать самим")
+    s = settled(chat)
+    pos = s["map"]["positions"][0]["id"]
+    chat.box["place"] = lambda p: {"messages": [{"id": m["id"], "places": [
+        {"element": pos}, {"new": "argument", "position": pos, "side": "against" if "нет" in m["text"] else "for", "text": m["text"]}]
+        if "нет" not in m["text"] else [{"new": "argument", "position": pos, "side": "against", "text": m["text"]}]} for m in p["new"]]}
+    for who, t in ((0, "повтор"), (1, "да потому"), (1, "и ещё"), (2, "нет времени")):
+        assert "id" in say(chat, who, t).json()
+        settled(chat)
+    p = settled(chat)["map"]["positions"][0]
+    assert p["people"] == 2                       # 0 и 1; возразивший в сторонники не попал
+    assert len(p["for"]) == 3 and p["against"][0]["people"] == 1
+
+
+def test_model_garbage_is_rejected(chat):
+    chat.box["place"] = lambda p: {"messages": [
+        {"id": 999, "places": [{"new": "position", "text": "чужое"}]},
+        {"id": p["new"][0]["id"], "places": [{"element": 777}, {"new": "argument", "position": 5, "side": "for", "text": "x"},
+                                             {"new": "position", "text": "  "}, "мусор"]}], "merge": [{"from": 1, "into": 2}, 5]}
+    say(chat, 0, "что-то")
+    s = settled(chat)
+    assert s["map"]["positions"] == [] and list(s["states"].values())[0]["s"] == "ignored"
+
+
+def test_refs_and_merge(chat):
+    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [
+        {"new": "position", "ref": "p1", "text": "А"}, {"new": "argument", "position": "p1", "side": "for", "text": "потому"}]}]}
+    say(chat, 0, "1")
+    a = settled(chat)["map"]["positions"][0]["id"]
+    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [{"new": "position", "ref": "x", "text": "А бис"}]}],
+                                   "merge": [{"from": "x", "into": a}]}
+    say(chat, 1, "2")
+    ps = settled(chat)["map"]["positions"]
+    assert len(ps) == 1 and ps[0]["people"] == 2
+
+
+def test_hold_offers_edit_and_force_sends(chat):
+    chat.box["hold"] = {"kind": "privacy", "why": "телефон", "fix": "без телефона"}
+    r = say(chat, 0, "мой номер 123").json()
+    assert r["held"]["fix"] == "без телефона" and get(chat)["msgs"] == []
+    assert "id" in say(chat, 0, "без телефона", force=True).json()
+    chat.box["hold"] = RuntimeError("модель легла")
+    assert "id" in say(chat, 0, "и так уйдёт").json()
+
+
+def test_detach_only_own_and_hide(chat):
+    mid = say(chat, 0, "Мысль").json()["id"]
+    assert settled(chat)["map"]["positions"]
+    assert chat.post("/api/d/1/chat/detach", json={"id": mid}, headers=H(chat.p[1])).status_code == 403
+    assert chat.post("/api/d/1/chat/detach", json={"id": mid}, headers=H(chat.p[0])).status_code == 200
+    s = get(chat)
+    assert s["map"]["positions"] == [] and s["msgs"][0]["text"] == "Мысль"
+    bad = say(chat, 1, "спам").json()["id"]
+    settled(chat)
+    private(chat, f"/hide 1 {bad}")
+    s = get(chat)
+    assert "спам" not in str(s) and s["map"]["positions"] == []
+
+
+def test_long_poll_returns_new_message(chat):
+    v = get(chat)["v"]
+    t = time.time()
+    assert get(chat, 0, f"?v={v}&after=0") == {"v": v, "same": True} and time.time() - t >= 2.9
+    mid = say(chat, 1, "новое").json()["id"]
+    t = time.time()
+    r = get(chat, 0, f"?v={v}&after=0")
+    assert [m["id"] for m in r["msgs"]] == [mid] and time.time() - t < 1
+
+
+def test_failed_model_keeps_message_pending_and_retries(chat, monkeypatch):
+    from app import chat as mod
+    n = []
+
+    def boom(p):
+        n.append(1)
+        raise RuntimeError("нет ответа")
+    chat.box["place"] = boom
+    real = asyncio.sleep
+    monkeypatch.setattr(mod.asyncio, "sleep", lambda s: real(0))
+    say(chat, 0, "важное")
+    for _ in range(100):
+        if len(n) >= 4:
+            break
+        time.sleep(0.02)
+    assert list(get(chat)["states"].values())[0]["s"] == "pending"
+    chat.box["place"] = lambda p: {"messages": [{"id": m["id"], "places": [{"new": "position", "text": "есть"}]} for m in p["new"]]}
+    get(chat)
+    assert settled(chat)["map"]["positions"][0]["text"] == "есть"
+
+
+def test_limits_closed_and_commands(chat, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "CHAT_PER_MINUTE", 2)
+    say(chat, 0, "1"); say(chat, 0, "2")
+    assert say(chat, 0, "3").status_code == 429
+    assert say(chat, 1, "x" * 1501).status_code == 413
+    assert "раундов нет" in private(chat, "/round 1")[0]["text"]
+    private(chat, "/finish 1")
+    assert say(chat, 1, "поздно").status_code == 409 and get(chat, 1)["closed"]
+
+
+def test_position_from_facilitator_lands_in_chat(chat):
+    h = H(chat.p[0])
+    chat.post("/api/d/1/start", headers=h)
+    chat.post("/api/d/1/say", json={"text": "Моя мысль"}, headers=h)
+    d = chat.post("/api/d/1/summary", json={}, headers=h).json()
+    assert chat.post("/api/d/1/confirm", json={"id": d["id"]}, headers=h).status_code == 200
+    s = settled(chat, 1)
+    assert s["msgs"][0]["via_ai"] and s["map"]["positions"]
+
+
+def test_rounds_mode_has_no_chat(chat):
+    private(chat, "/mode 1 rounds")
+    assert chat.get("/api/d/1/chat", headers=H(chat.p[0])).status_code == 409
+
+
+def test_old_database_gets_mode_column(tmp_path):
+    from app import db, dialog_db as ddb
+
+    async def go():
+        await db.init(str(tmp_path / "old.db"))
+        await ddb._c().executescript(ddb.SCHEMA.replace(
+            "    mode         TEXT NOT NULL DEFAULT 'rounds',  -- chat: общий чат | rounds: раунды с карточками\n", ""))
+        await ddb._run("INSERT INTO d_dialogs (title, question, key_pem, key_n, created_at) VALUES ('т','в','','1',1)")
+        await ddb.init()
+        assert (await ddb.get_dialog(1))["mode"] == "rounds"
+        await db.close()
+    asyncio.run(go())

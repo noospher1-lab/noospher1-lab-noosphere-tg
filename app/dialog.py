@@ -152,7 +152,7 @@ async def page():
 async def info(dialog_id: int):
     d = await _dialog(dialog_id)
     return {"id": d["id"], "title": d["title"], "question": d["question"], "intro": d["intro"],
-            "status": d["status"], "round": d["round"], "access": d["access"],
+            "status": d["status"], "round": d["round"], "access": d["access"], "mode": d["mode"],
             "key_n": format(_key_n(d), "x"), "voice": voice.available(), "ai": facil.enabled()}
 
 
@@ -350,6 +350,9 @@ async def confirm(dialog_id: int, request: Request, x_pass: str | None = Header(
         await ddb.save_draft(dialog_id, p["pid"], d["round"], theses)
         dr = await ddb.draft(dialog_id, p["pid"], d["round"])
     await ddb.confirm(dr["id"], dialog_id, p["pid"])
+    if d["mode"] == "chat":      # одна карта на всех: позиция приходит на неё через чат
+        from . import chat
+        await chat.post(dialog_id, p["pid"], "\n".join(dr["theses"]), via_ai=True)
     return {"ok": True}
 
 
@@ -561,6 +564,8 @@ ADMIN_HELP = """Команды организатора:
 /open N — открыть обсуждение N для участников
 /invites N 20 — выдать 20 одноразовых кодов приглашения
 /access N open|invite — вход по коду или свободный
+/mode N chat|rounds — общий чат (по умолчанию) или раунды с карточками
+/hide N 45 — скрыть сообщение №45 в чате и убрать его с карты
 /intro N текст — поменять вводный текст
 /round N — закрыть раунд: собрать карточки, опубликовать карту, открыть следующий
 /finish N — закрыть последний раунд и завершить обсуждение
@@ -581,8 +586,11 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
             return True
         await send(chat_id, f"<b>{_esc(d['title'])}</b>\n\n{_esc(d['question'])}\n\n"
                             "Обсуждение анонимное: вы получите пропуск, который сервер не может связать "
-                            "с вашим аккаунтом Telegram. Ответы видны другим только в опубликованной карте "
-                            "раунда, под псевдонимом не подписываются.",
+                            "с вашим аккаунтом Telegram. " +
+                            ("В чате другие видят ваши сообщения под случайным ником."
+                             if d["mode"] == "chat" else
+                             "Ответы видны другим только в опубликованной карте "
+                             "раунда, под псевдонимом не подписываются."),
                    markup=open_button(d["id"]), html=True)
         return True
     if not text.startswith("/") or uid not in config.ADMIN_IDS:
@@ -590,7 +598,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "intro", "round", "finish", "dialogs", "export", "dhelp"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "dhelp"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -626,8 +634,8 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
             raise _Usage("Формат: /new Заголовок | Вопрос | Вводный текст")
         pem, n = await asyncio.to_thread(blind.new_key)
         did = await ddb.create_dialog(parts[0][:120], parts[1][:600], (parts[2] if len(parts) > 2 else "")[:2000],
-                                      "invite", pem, n)
-        await send(chat_id, f"Создано обсуждение {did} (черновик, вход по кодам).\n"
+                                      "invite", pem, n, "chat")
+        await send(chat_id, f"Создано обсуждение {did} (черновик, вход по кодам, общий чат).\n"
                             f"Проверить самому: t.me/{me['username']}?start=d{did}\n"
                             f"Коды: /invites {did} 20 · Открыть: /open {did}")
     elif cmd == "dialogs":
@@ -660,6 +668,24 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
                 raise _Usage("Формат: /access 1 open  или  /access 1 invite")
             await ddb.set_dialog(d["id"], access=rest)
             await send(chat_id, f"Вход в обсуждение {d['id']}: {'свободный' if rest == 'open' else 'по кодам'}.")
+        elif cmd == "mode":
+            if rest not in ("chat", "rounds"):
+                raise _Usage("Формат: /mode 1 chat  или  /mode 1 rounds")
+            await ddb.set_dialog(d["id"], mode=rest)
+            await send(chat_id, f"Обсуждение {d['id']}: {'общий чат' if rest == 'chat' else 'раунды с карточками'}.")
+        elif cmd == "hide":
+            from . import chat
+            if not rest.isdigit() or not await chat.hide(d["id"], int(rest)):
+                raise _Usage("Нет такого сообщения. Формат: /hide 1 45 (номер виден под сообщением)")
+            await send(chat_id, f"Сообщение {rest} скрыто и убрано с карты.")
+        elif d["mode"] == "chat" and cmd == "round":
+            raise _Usage("В общем чате раундов нет, карта растёт сама. Завершить обсуждение: "
+                         f"/finish {d['id']}. Включить раунды: /mode {d['id']} rounds")
+        elif d["mode"] == "chat" and cmd == "finish":
+            from . import chat
+            await ddb.set_dialog(d["id"], status="closed")
+            chat.bump(d["id"])
+            await send(chat_id, "Обсуждение завершено. Чат и карта остались открыты для чтения.")
         elif cmd == "intro":
             await ddb.set_dialog(d["id"], intro=rest[:2000])
             await send(chat_id, "Вводный текст обновлён.")
@@ -667,7 +693,8 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
             await send(chat_id, f"Закрываю раунд {d['round']} обсуждения {d['id']}. Это займёт до пары минут.")
             asyncio.create_task(_close_and_report(d["id"], cmd == "finish", chat_id, send))
         elif cmd == "export":
-            data = json.dumps(await ddb.export(d["id"]), ensure_ascii=False, indent=1).encode()
+            from . import chat
+            data = json.dumps(dict(await ddb.export(d["id"]), chat=await chat.export(d["id"])), ensure_ascii=False, indent=1).encode()
             if hasattr(bot, "send_document"):
                 await bot.send_document(chat_id, f"dialog-{d['id']}.json", data,
                                         caption="Сырые разговоры. Только для проверки на время теста.")

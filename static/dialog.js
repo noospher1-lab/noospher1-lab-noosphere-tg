@@ -211,16 +211,18 @@ const ROOT = new Set(["home", "welcome"]);
 
 function show(name) {
   if (Rec.media) stopRec();
+  if (S.screen === "talk" || S.screen === "talkmap") { if (name !== "talk" && name !== "talkmap") Talk.leave(); }
   document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name; });
   S.screen = name;
   $("top").hidden = !S.me;
-  $("mapBtn").hidden = !S.me || name === "map" || !S.me.published.length;
+  $("mapBtn").hidden = !S.me || name === "map" || S.info.mode === "chat" || !S.me.published.length;
   if (tg) { ROOT.has(name) ? tg.BackButton.hide() : tg.BackButton.show(); }
   const sc = $(name); if (sc && name !== "chat") sc.scrollTop = 0;
 }
 
 function back() {
   if (S.screen === "summary") show("chat");
+  else if (S.screen === "talkmap") show("talk");
   else if (S.screen === "backup") { loadHome(); }
   else loadHome();
 }
@@ -260,7 +262,7 @@ async function restore() {
   const code = $("restoreCode").value.replace(/\s+/g, "");
   if (!/^[0-9a-f]{64}\.[0-9a-f]+$/.test(code)) { toast("Код не похож на резервный. Скопируйте его целиком."); return; }
   S.pass = code;
-  try { await loadHome(); store.set(passKey(), code); toast("Вы вошли по резервному коду."); }
+  try { await enter(); store.set(passKey(), code); toast("Вы вошли по резервному коду."); }
   catch (e) { S.pass = null; toast(e.message); }
 }
 
@@ -281,22 +283,31 @@ function cardView(c, opts = {}) {
   return box;
 }
 
+/** После входа: в обсуждении с общим чатом сразу чат, иначе главная. */
+async function enter() {
+  await loadHome();
+  if (S.info.mode === "chat") Talk.open();
+}
+
 function renderHome() {
-  const m = S.me;
+  const m = S.me, chat = S.info.mode === "chat";
+  $("talkBlock").hidden = !chat;
+  $("posHead").textContent = chat ? "Разобраться наедине с ИИ" : "Ваша позиция";
   S.history = m.turns;
   $("nick").textContent = m.nick;
   $("roundBadge").hidden = false;
+  $("roundBadge").hidden = chat && m.status !== "closed";
   $("roundBadge").textContent = m.status === "closed" ? "завершено" : `раунд ${m.round}`;
   const head = $("homeHead"); head.replaceChildren();
   head.append(el("p", { class: "question" }, S.info.question));
   if (m.status === "closed")
-    head.append(el("div", { class: "note" }, "Обсуждение завершено. Карты раундов открыты для чтения."));
+    head.append(el("div", { class: "note" }, chat ? "Обсуждение завершено. Чат и карта открыты для чтения." : "Обсуждение завершено. Карты раундов открыты для чтения."));
   else if (m.closing)
     head.append(el("div", { class: "note" }, "Раунд сейчас закрывается. Через минуту появится новая карта."));
 
   // предложения карточек
   const pb = $("proposals"); pb.replaceChildren();
-  $("proposalsBlock").hidden = !m.proposals.length || m.status === "closed";
+  $("proposalsBlock").hidden = chat || !m.proposals.length || m.status === "closed";
   for (const c of m.proposals) {
     const card = cardView(c, { tag: "Вашу позицию отнесли сюда" });
     card.append(el("p", { class: "hint" }, "Это ваша позиция? Если нет, она останется отдельной карточкой."),
@@ -310,7 +321,7 @@ function renderHome() {
   const mp = $("myPosition"); mp.replaceChildren();
   if (m.statement) {
     mp.append(el("article", { class: "pcard mine" }, el("ol", { class: "theses" }, m.statement.theses.map(t => el("li", null, t)))));
-    if (!m.my_cards.length && !m.proposals.length && m.status !== "closed")
+    if (!chat && !m.my_cards.length && !m.proposals.length && m.status !== "closed")
       mp.append(el("p", { class: "hint" }, "Позиция встанет на карту, когда раунд закроется."));
     if (m.status !== "closed")
       mp.append(el("button", { class: "secondary", type: "button", onclick: openChat },
@@ -319,13 +330,14 @@ function renderHome() {
     mp.append(el("p", { class: "hint" }, "Позиция сформулирована, но ещё не подтверждена."),
       el("button", { class: "primary", type: "button", onclick: () => openSummary(m.draft) }, "Посмотреть и подтвердить"));
   } else if (m.status !== "closed") {
-    mp.append(el("p", { class: "hint" }, "Расскажите фасилитатору, что вы думаете и почему. Текстом или голосом, без спешки."),
+    mp.append(el("p", { class: "hint" }, chat ? "Если трудно сказать сразу всем: ИИ расспросит вас и поможет собрать мысль. Потом она появится в чате."
+        : "Расскажите фасилитатору, что вы думаете и почему. Текстом или голосом, без спешки."),
       el("button", { class: "primary", type: "button", onclick: openChat }, m.turns.length ? "Продолжить разговор" : "Рассказать свою позицию"));
   } else mp.append(el("p", { class: "empty" }, "Вы не сформулировали позицию."));
 
   // очередь чужих карточек
   const q = m.queue;
-  $("queueBlock").hidden = !q.length;
+  $("queueBlock").hidden = chat || !q.length;
   const qi = $("queueInfo"); qi.replaceChildren();
   if (q.length) {
     const done = q.filter(c => c.state === "replied").length;
@@ -338,7 +350,7 @@ function renderHome() {
 
   // опубликованные карты
   const rb = $("rounds"); rb.replaceChildren();
-  $("roundsBlock").hidden = !m.published.length;
+  $("roundsBlock").hidden = chat || !m.published.length;
   for (const r of m.published) rb.append(el("button", { type: "button", onclick: () => openMap(r) }, `Раунд ${r}`));
   show("home");
 }
@@ -457,6 +469,7 @@ async function confirmSummary() {
   let cards;
   try {
     await api("/confirm", { method: "POST", body });
+    if (S.info.mode === "chat") { busy(""); haptic("success"); Talk.open(); return; }
     cards = await freshCards();
   } catch (e) { toast(e.message); return; }
   finally { busy(""); }
@@ -599,7 +612,9 @@ function wire() {
     try { await navigator.clipboard.writeText(S.pass); toast("Скопировано. Сохраните в надёжном месте."); }
     catch (e) { toast("Не удалось скопировать. Выделите код и скопируйте вручную."); }
   };
-  $("backupDone").onclick = loadHome;
+  $("backupDone").onclick = () => (S.me ? loadHome() : enter()).catch(e => toast(e.message));
+  $("openTalk").onclick = Talk.open;
+  Talk.wire();
   $("showBackup").onclick = () => { $("backupCode").textContent = S.pass; show("backup"); };
   $("mapBtn").onclick = () => openMap(S.me.published[S.me.published.length - 1]);
   $("chatSend").onclick = sendChat;
@@ -652,7 +667,7 @@ async function main() {
   wire();
   S.pass = store.get(passKey());
   if (S.pass) {
-    try { await loadHome(); return; }
+    try { await enter(); return; }
     catch (e) { if (e.status !== 401) { toast(e.message); } S.pass = null; }
   }
   renderWelcome();

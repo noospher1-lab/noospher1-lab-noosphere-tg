@@ -66,6 +66,13 @@ DIALOG_APP_SHORT_NAME = _env("DIALOG_APP_SHORT_NAME", "dialog")
 # Лимиты на участника за раунд: защита бюджета и от флуда.
 DIALOG_TURNS_PER_ROUND = int(_env("DIALOG_TURNS_PER_ROUND", "40"))
 DIALOG_CHECKS_PER_ROUND = int(_env("DIALOG_CHECKS_PER_ROUND", "60"))
+# --- общий чат (app/chat.py) ---
+MODEL_CHAT_MAP = _env("MODEL_CHAT_MAP", MODEL_FACIL)      # раскладывает сообщения по карте
+CHAT_DEBOUNCE = float(_env("CHAT_DEBOUNCE", "2"))         # секунд ждать соседние сообщения
+CHAT_CHECK_TIMEOUT = float(_env("CHAT_CHECK_TIMEOUT", "6"))  # проверка перед отправкой, потом без неё
+CHAT_WAIT = float(_env("CHAT_WAIT", "20"))                # длинный опрос, секунд
+CHAT_PER_MINUTE = int(_env("CHAT_PER_MINUTE", "12"))
+CHAT_PER_HOUR = int(_env("CHAT_PER_HOUR", "80"))
 # Голос: расшифровка на этом же сервере (faster-whisper), запись наружу не уходит
 # и на диск не пишется. off — кнопка микрофона не показывается.
 VOICE = _env("VOICE", "on") == "on"

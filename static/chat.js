@@ -1,0 +1,316 @@
+/* Общий чат: все пишут под никами и видят друг друга, над чатом живая карта.
+ * Мысль, которая встала на карту, на глазах вылетает из сообщения к своему ответу.
+ * Чужой текст выводится только через textContent. */
+"use strict";
+
+const Talk = (() => {
+  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, loop: 0, sending: false };
+  const list = () => $("talkMsgs"), pane = () => $("talkScroll");
+  const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
+  const ids = () => [...T.msgs.keys()];
+  const hue = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+
+  // --- вход и обновления ----------------------------------------------------------
+
+  async function open() {
+    show("talk");
+    $("talkInput").dispatchEvent(new Event("input"));     // высота поля считается, только когда оно видно
+    const my = ++T.loop;
+    $("talkQuestion").textContent = S.info.question;
+    if (!T.map) busy("Открываю чат…");
+    try { reset(await api("/chat")); }
+    catch (e) { toast(e.message, 5000); if (e.status === 401) return; }
+    finally { busy(""); }
+    poll(my);
+  }
+
+  function leave() { T.loop++; }
+
+  async function poll(my) {
+    let fail = 0;
+    while (my === T.loop) {
+      try {
+        const all = ids(), r = T.v
+          ? await api(`/chat?after=${all.length ? all[all.length - 1] : 0}&first=${all[0] || 0}&v=${T.v}`)
+          : await api("/chat");
+        if (my !== T.loop) return;
+        fail = 0; $("talkOff").hidden = true;
+        if (!r.same) T.v ? update(r) : reset(r);
+      } catch (e) {
+        if (my !== T.loop) return;
+        if (e.status === 401 || e.status === 409 || e.status === 404) { toast(e.message, 5000); return; }
+        $("talkOff").hidden = false;
+        await new Promise(f => setTimeout(f, Math.min(10000, 1000 * 2 ** fail++)));
+      }
+    }
+  }
+
+  function takeMap(r) {
+    T.map = r.map; T.v = r.v; T.closed = r.closed;
+    T.els = new Map();
+    for (const p of r.map.positions) {
+      T.els.set(p.id, { text: p.text, chip: p.id });
+      for (const s of ["for", "against"]) for (const a of p[s]) T.els.set(a.id, { text: a.text, chip: p.id, side: s });
+    }
+    for (const q of r.map.questions) T.els.set(q.id, { text: q.text, chip: "q" });
+    $("talkComposer").hidden = r.closed; $("talkClosed").hidden = !r.closed;
+    $("talkPeople").textContent = r.map.people ? people(r.map.people) : "";
+    drawStrip();
+    if (S.screen === "talkmap") drawMap();
+  }
+
+  function reset(r) {
+    T.msgs = new Map(r.msgs.map(m => [m.id, m])); T.states = r.states; T.older = r.older;
+    takeMap(r);
+    list().replaceChildren(...r.msgs.map(view));
+    $("talkOlder").hidden = !T.older;
+    empty(); toEnd();
+  }
+
+  function update(r) {
+    const stick = atEnd(), was = T.states;
+    const fresh = r.msgs.filter(m => !T.msgs.has(m.id));
+    T.states = r.states;
+    const flying = [];
+    for (const [id, st] of Object.entries(r.states)) {
+      const old = was[id];
+      if (T.msgs.has(+id) && old && old.s === "pending" && st.s === "linked") st.els.forEach(e => flying.push([+id, e]));
+    }
+    const before = chipCounts();
+    takeMap(r);
+    for (const id of T.msgs.keys()) {
+      const a = was[id], b = r.states[id];
+      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join()) refresh(id);
+      else if (b.els.length) foot(id);      // формулировка на карте могла смениться
+    }
+    for (const m of fresh) { T.msgs.set(m.id, m); list().append(view(m)); }
+    empty();
+    if (stick || fresh.some(m => m.mine)) toEnd(); else if (fresh.length) $("talkDown").hidden = false;
+    if (S.screen === "talk") fly(flying, before);
+  }
+
+  async function older() {
+    const first = ids()[0];
+    if (!first || !T.older) return false;
+    const r = await api(`/chat?before=${first}`);
+    const h = pane().scrollHeight;
+    T.msgs = new Map([...r.msgs.map(m => [m.id, m]), ...T.msgs]);
+    Object.assign(T.states, r.states); T.older = r.older;
+    list().prepend(...r.msgs.map(view));
+    $("talkOlder").hidden = !T.older;
+    pane().scrollTop += pane().scrollHeight - h;
+    return true;
+  }
+
+  // --- сообщения --------------------------------------------------------------------
+
+  const node = id => list().querySelector(`[data-id="${id}"]`);
+  const atEnd = () => pane().scrollHeight - pane().scrollTop - pane().clientHeight < 80;
+  function toEnd() { $("talkDown").hidden = true; requestAnimationFrame(() => { pane().scrollTop = pane().scrollHeight; }); }
+  function empty() { $("talkEmpty").hidden = T.msgs.size > 0; }
+
+  function view(m) {
+    const hidden = (T.states[m.id] || {}).s === "hidden";
+    const box = el("div", { class: "tmsg" + (m.mine ? " me" : "") + (hidden ? " gone" : ""), "data-id": m.id },
+      el("div", { class: "bub" },
+        m.mine ? null : el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.nick),
+        m.reply ? el("button", { class: "quote", type: "button", onclick: () => goTo(m.reply.id) },
+          el("b", null, m.reply.nick), el("span", null, m.reply.text)) : null,
+        m.via_ai ? el("span", { class: "via" }, "позиция, собранная с ИИ") : null,
+        el("div", { class: "txt" }, hidden ? "Сообщение скрыто организатором." : m.text)),
+      el("div", { class: "tfoot" }));
+    fillFoot(box.lastChild, m, T.states[m.id]);
+    return box;
+  }
+
+  function fillFoot(f, m, st) {
+    f.replaceChildren();
+    if (!st || st.s === "hidden") return;
+    for (const id of st.els) {
+      const e = T.els.get(id);
+      if (e) f.append(el("button", { class: "onmap", type: "button", onclick: () => openMap(id) },
+        el("i", { class: "k " + (e.side || (e.chip === "q" ? "q" : "p")) }), el("span", null, e.text)));
+    }
+    if (st.s === "pending") f.append(el("span", { class: "reading" }, "ИИ читает"));
+    const row = el("div", { class: "row" });
+    if (!T.closed) row.append(el("button", { type: "button", onclick: () => setReply(m) }, "Ответить"));
+    if (m.mine && st.s === "linked" && !T.closed) row.append(el("button", { type: "button", onclick: () => detach(m.id) }, "Поняли не так"));
+    row.append(el("span", null, "№" + m.id));
+    f.append(row);
+  }
+
+  function foot(id) { const n = node(id); if (n) fillFoot(n.querySelector(".tfoot"), T.msgs.get(id), T.states[id]); }
+  function refresh(id) {
+    if (T.states[id] && T.states[id].s === "hidden") { const n = node(id); if (n) n.replaceWith(view(T.msgs.get(id))); }
+    else foot(id);
+  }
+
+  async function goTo(id) {
+    show("talk");
+    try { while (!T.msgs.has(id) && await older()); } catch (e) { toast(e.message); }
+    const n = node(id);
+    if (!n) { toast("Сообщение не найдено."); return; }
+    n.scrollIntoView({ block: "center", behavior: calm() ? "auto" : "smooth" });
+    n.classList.add("hot"); setTimeout(() => n.classList.remove("hot"), 1800);
+  }
+
+  // --- отправка ---------------------------------------------------------------------
+
+  function setReply(m) {
+    T.reply = m ? m.id : null;
+    $("talkReply").hidden = !m;
+    if (m) { $("talkReplyNick").textContent = m.mine ? "вы" : m.nick; $("talkReplyText").textContent = m.text; $("talkInput").focus(); }
+  }
+
+  async function send(force) {
+    const input = $("talkInput"), text = input.value.trim();
+    if (!text || T.sending) return;
+    T.sending = true; $("talkSend").disabled = true; $("talkHold").hidden = true;
+    $("talkSend").classList.add("wait");
+    try {
+      const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, force: !!force } });
+      if (r.held) { hold(r.held); return; }
+      input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
+    } catch (e) { toast(e.message, 5000); }
+    finally { T.sending = false; $("talkSend").disabled = false; $("talkSend").classList.remove("wait"); }
+  }
+
+  function hold(h) {
+    haptic("warning");
+    const box = $("talkHold");
+    box.replaceChildren(
+      el("b", null, h.kind === "privacy" ? "Стоп. По этому вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
+      h.why ? el("p", null, h.why) : null,
+      h.fix ? el("p", { class: "fix" }, h.fix) : null,
+      el("div", { class: "acts" },
+        h.fix ? el("button", { class: "primary", type: "button", onclick: () => {
+          $("talkInput").value = h.fix; $("talkInput").dispatchEvent(new Event("input")); send(true);
+        } }, "Отправить так") : null,
+        el("button", { class: "secondary", type: "button", onclick: () => { box.hidden = true; $("talkInput").focus(); } }, "Поправлю сам"),
+        el("button", { class: "secondary", type: "button", onclick: () => send(true) }, "Оставить как есть")));
+    box.hidden = false;
+  }
+
+  async function detach(id) {
+    try { await api("/chat/detach", { method: "POST", body: { id } }); toast("Мысль снята с карты. Можно написать её иначе."); }
+    catch (e) { toast(e.message); }
+  }
+
+  // --- карта над чатом --------------------------------------------------------------
+
+  const chip = id => $("talkStrip").querySelector(`[data-chip="${id}"]`);
+  function chipCounts() {
+    const c = {};
+    $("talkStrip").querySelectorAll("[data-chip]").forEach(x => { c[x.dataset.chip] = +x.dataset.n; });
+    return c;
+  }
+
+  function drawStrip() {
+    const s = $("talkStrip"), x = s.scrollLeft;
+    const item = (id, n, text, cls) => el("button", { type: "button", class: cls, "data-chip": id, "data-n": n,
+      onclick: () => openMap(id) }, el("b", null, n), el("span", null, text));
+    const m = T.map;
+    s.replaceChildren(...m.positions.map(p => item(p.id, p.people, p.text, "")));
+    if (m.questions.length) s.append(item("q", m.questions.length, plural(m.questions.length, "открытый вопрос", "открытых вопроса", "открытых вопросов"), "q"));
+    if (!s.children.length) s.append(el("span", { class: "none" }, "Здесь появятся мнения из чата"));
+    s.scrollLeft = x;
+  }
+
+  function openMap(focus) {
+    show("talkmap"); drawMap();
+    const n = focus && $("talkmapBody").querySelector(`[data-el="${focus}"]`);
+    if (n) { n.scrollIntoView({ block: "center" }); n.classList.add("hot"); setTimeout(() => n.classList.remove("hot"), 1800); }
+  }
+
+  function drawMap() {
+    const m = T.map, body = $("talkmapBody");
+    const src = x => el("button", { class: "src", type: "button", onclick: () => goTo(x.msgs[x.msgs.length - 1]) },
+      `${x.msgs.length} ${plural(x.msgs.length, "сообщение", "сообщения", "сообщений")} в чате`);
+    const args = (p, side, title) => p[side].length ? el("div", { class: "side " + side }, el("h3", null, title),
+      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), src(a))))) : null;
+    const top = Math.max(1, m.people);
+    const ps = [...m.positions].sort((a, b) => b.people - a.people || a.id - b.id);
+    body.replaceChildren(el("p", { class: "question" }, S.info.question),
+      ...ps.map(p => el("article", { class: "pcard", "data-el": p.id },
+        el("div", { class: "t" }, p.text),
+        el("div", { class: "stat" }, el("span", null, el("b", null, p.people), ` из ${m.people} в чате`)),
+        el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
+        args(p, "for", "За"), args(p, "against", "Против"),
+        p.msgs.length ? src(p) : null)));
+    if (m.questions.length) body.append(el("article", { class: "pcard", "data-el": "q" }, el("div", { class: "t" }, "Открытые вопросы"),
+      m.questions.map(q => el("div", { class: "arg", "data-el": q.id }, el("b", null, "?"), el("div", null, el("p", null, q.text), src(q))))));
+    if (!ps.length && !m.questions.length) body.append(el("p", { class: "empty" }, "Карта пока пустая. Она растёт сама, когда люди пишут в чат."));
+    else body.append(el("p", { class: "hint" }, "ИИ раскладывает сообщения и может ошибиться. Если вас поняли не так, нажмите это под своим сообщением."));
+  }
+
+  // --- мысль летит из сообщения на карту ----------------------------------------------
+
+  function pulse(id, plus) {
+    const c = chip(id);
+    if (!c) return;
+    c.classList.add("got"); setTimeout(() => c.classList.remove("got"), 1500);
+    if (!plus) return;
+    const p = el("i", { class: "plus" }, "+" + plus);
+    c.append(p);
+    if (!calm()) p.animate([{ opacity: 0, transform: "scale(.4)" }, { opacity: 1, transform: "none", offset: .2 }, { opacity: 1, offset: .75 }, { opacity: 0 }], { duration: 1700 });
+    setTimeout(() => p.remove(), 1700);
+  }
+
+  async function fly(items, before) {
+    const now = chipCounts(), grew = id => Math.max(0, (now[id] || 0) - (before[id] || 0));
+    const area = pane().getBoundingClientRect(), told = new Set();
+    let shown = 0;
+    // сообщения успевают встать на место после прокрутки
+    await new Promise(f => requestAnimationFrame(() => requestAnimationFrame(f)));
+    // из одного сообщения летит одна мысль: довод говорит больше, чем сам ответ
+    const best = new Map();
+    for (const [mid, eid] of items) if (T.els.has(eid) && (!best.has(mid) || T.els.get(eid).side)) best.set(mid, eid);
+    for (const [mid, eid] of items) {
+      const e = T.els.get(eid), n = node(mid);
+      if (!e) continue;
+      const plus = told.has(e.chip) ? 0 : grew(e.chip);
+      told.add(e.chip);
+      const r = n && n.querySelector(".bub").getBoundingClientRect();
+      if (best.get(mid) !== eid || calm() || shown >= 4 || !r || r.bottom < area.top + 20 || r.top > area.bottom - 20) { pulse(e.chip, plus); continue; }
+      setTimeout(() => one(r, e, plus), 420 * shown++);
+    }
+  }
+
+  function one(r, e, plus) {
+    const c = chip(e.chip);
+    if (!c || S.screen !== "talk") return;
+    const s = $("talkStrip");
+    s.scrollLeft = c.offsetLeft - (s.clientWidth - c.offsetWidth) / 2;
+    const t = c.getBoundingClientRect();
+    const g = el("div", { class: "thought", "aria-hidden": "true" }, e.text);
+    document.body.append(g);
+    const w = g.offsetWidth, h = g.offsetHeight;
+    const x0 = Math.min(Math.max(8, r.left + (r.width - w) / 2), innerWidth - w - 8), y0 = Math.max(60, r.top + (Math.min(r.height, 120) - h) / 2);
+    const x1 = t.left + t.width / 2 - w / 2, y1 = t.top + t.height / 2 - h / 2;
+    const at = (x, y, k) => `translate(${x}px, ${y}px) scale(${k})`;
+    g.animate([
+      { opacity: 0, transform: at(x0, y0 + 8, .92) },
+      { opacity: 1, transform: at(x0, y0 - 12, 1.03), offset: .16, easing: "linear" },
+      { opacity: 1, transform: at(x0, y0 - 14, 1.03), offset: .56, easing: "cubic-bezier(.5,0,.3,1)" },
+      { opacity: .9, transform: at(x1, y1, .3), offset: .97 },
+      { opacity: 0, transform: at(x1, y1, .25) }], { duration: 2000, fill: "both" })
+      .finished.then(() => pulse(e.chip, plus)).catch(() => {}).finally(() => g.remove());
+  }
+
+  function wire() {
+    $("talkSend").onclick = () => send(false);
+    $("talkInput").addEventListener("keydown", e => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); }
+    });
+    $("talkReplyX").onclick = () => setReply(null);
+    $("talkOlder").onclick = () => older().catch(e => toast(e.message));
+    $("talkDown").onclick = toEnd;
+    $("talkAll").onclick = () => openMap();
+    $("talkmapBack").onclick = () => show("talk");
+    pane().addEventListener("scroll", () => { if (atEnd()) $("talkDown").hidden = true; }, { passive: true });
+    autosize($("talkInput")); wireMic("talkMic", "talkInput");
+  }
+
+  return { open, leave, wire };
+})();
