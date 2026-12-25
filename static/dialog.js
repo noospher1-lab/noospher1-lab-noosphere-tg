@@ -38,8 +38,17 @@ function plural(n, one, few, many) {
 }
 
 function autosize(t) {
-  const f = () => { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, innerHeight * 0.4) + "px"; };
-  t.addEventListener("input", f); f();
+  // у скрытого поля высота равна нулю: считаем, только когда оно на экране (см. fit)
+  const f = () => { t.style.height = "auto"; if (t.scrollHeight) t.style.height = Math.min(t.scrollHeight + 2, innerHeight * 0.4) + "px"; };
+  t.addEventListener("input", f); t.dataset.auto = "1"; f();
+}
+
+/** Пересчитать высоту полей: экран открылся, выехала или спряталась клавиатура, телефон повернули. */
+function fit() {
+  document.querySelectorAll(".screen:not([hidden]) textarea[data-auto]").forEach(t => {
+    t.style.height = "auto";
+    if (t.scrollHeight) t.style.height = Math.min(t.scrollHeight + 2, innerHeight * 0.4) + "px";
+  });
 }
 
 const store = {
@@ -218,6 +227,7 @@ function show(name) {
   $("mapBtn").hidden = !S.me || name === "map" || S.info.mode === "chat" || !S.me.published.length;
   if (tg) { ROOT.has(name) ? tg.BackButton.hide() : tg.BackButton.show(); }
   const sc = $(name); if (sc && name !== "chat") sc.scrollTop = 0;
+  fit();
 }
 
 function back() {
@@ -331,7 +341,7 @@ function renderHome() {
       el("button", { class: "primary", type: "button", onclick: () => openSummary(m.draft) }, "Посмотреть и подтвердить"));
   } else if (m.status !== "closed") {
     mp.append(el("p", { class: "hint" }, chat ? "Если трудно сказать сразу всем: ИИ расспросит вас и поможет собрать мысль. Потом она появится в чате."
-        : "Расскажите фасилитатору, что вы думаете и почему. Текстом или голосом, без спешки."),
+        : "Расскажите фасилитатору, что вы думаете и почему, без спешки."),
       el("button", { class: "primary", type: "button", onclick: openChat }, m.turns.length ? "Продолжить разговор" : "Рассказать свою позицию"));
   } else mp.append(el("p", { class: "empty" }, "Вы не сформулировали позицию."));
 
@@ -386,10 +396,12 @@ async function answerProposal(c, accept, ev) {
 function renderMessages(turns) {
   const box = $("messages"); box.replaceChildren();
   for (const t of turns) box.append(el("div", { class: "msg " + t.role }, t.text));
-  const userSaid = turns.some(t => t.role === "user");
-  $("formulate").hidden = !userSaid;
+  // Кнопка появляется, когда фасилитатор всё уточнил. Пока его вопрос ждёт ответа, её нет.
+  const said = turns.filter(t => t.role === "user").length, last = turns[turns.length - 1];
+  const waiting = !last || last.role === "user";
+  $("formulate").hidden = waiting ? !S.aiDown : !(S.ready || said >= 4 || (S.ready === undefined && said >= 2));
   $("formulate").textContent = S.gate ? "Готово, открыть чат" : "Сформулировать мою позицию";
-  $("chatSkip").hidden = !(S.gate && userSaid);
+  $("chatSkip").hidden = !(S.gate && said && (!waiting || S.aiDown));
   requestAnimationFrame(() => { $("chat").scrollTop = $("chat").scrollHeight; });
 }
 
@@ -407,7 +419,7 @@ async function sendChat() {
   const text = input.value.trim();
   if (!text) return;
   input.value = ""; input.dispatchEvent(new Event("input"));
-  S.history.push({ role: "user", text });
+  S.history.push({ role: "user", text }); S.ready = false; S.aiDown = false;
   renderMessages(S.history);
   const typing = el("div", { class: "msg facilitator typing" }, "Фасилитатор пишет");
   $("messages").append(typing);
@@ -415,11 +427,11 @@ async function sendChat() {
   $("chatSend").disabled = true;
   try {
     const r = await api("/say", { method: "POST", body: { text } });
-    S.history.push({ role: "facilitator", text: r.reply });
+    S.history.push({ role: "facilitator", text: r.reply }); S.ready = !!r.ready;
     renderMessages(S.history);
     $("formulate").classList.toggle("ready", !!r.ready);
   } catch (e) {
-    typing.remove();
+    S.aiDown = true; renderMessages(S.history);      // ИИ не ответил: дальше можно и без него
     toast(e.message, 5000);
   } finally { $("chatSend").disabled = false; }
 }
@@ -652,6 +664,8 @@ function wire() {
   wireMic("chatMic", "chatInput"); wireMic("paraMic", "paraInput");
   wireMic("replyMic", "replyInput"); wireMic("fixMic", "fixInput");
   if (tg) tg.BackButton.onClick(back);
+  addEventListener("resize", fit);
+  if (tg && tg.onEvent) tg.onEvent("viewportChanged", fit);
 }
 
 async function main() {

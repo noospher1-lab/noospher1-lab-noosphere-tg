@@ -71,13 +71,13 @@ MODEL_CHAT_MAP = _env("MODEL_CHAT_MAP", MODEL_FACIL)      # раскладыва
 CHAT_FIRST = _env("CHAT_FIRST", "1") == "1"               # чат открывается после своего ответа
 CHAT_FIRST_MIN = int(_env("CHAT_FIRST_MIN", "20"))        # знаков в первом ответе, чтобы не отделаться «+»
 CHAT_DEBOUNCE = float(_env("CHAT_DEBOUNCE", "2"))         # секунд ждать соседние сообщения
-CHAT_CHECK_TIMEOUT = float(_env("CHAT_CHECK_TIMEOUT", "6"))  # проверка перед отправкой, потом без неё
+CHAT_CHECK_TIMEOUT = float(_env("CHAT_CHECK_TIMEOUT", "6"))  # проверка перед отправкой, две попытки
 CHAT_WAIT = float(_env("CHAT_WAIT", "20"))                # длинный опрос, секунд
 CHAT_PER_MINUTE = int(_env("CHAT_PER_MINUTE", "12"))
 CHAT_PER_HOUR = int(_env("CHAT_PER_HOUR", "80"))
 # Голос: расшифровка на этом же сервере (faster-whisper), запись наружу не уходит
-# и на диск не пишется. off — кнопка микрофона не показывается.
-VOICE = _env("VOICE", "on") == "on"
+# и на диск не пишется. Пока выключен: на время первого теста только текст. VOICE=on включает.
+VOICE = _env("VOICE", "off") == "on"
 WHISPER_MODEL = _env("WHISPER_MODEL", "small")      # tiny | base | small | medium
 WHISPER_THREADS = int(_env("WHISPER_THREADS", "4"))
 VOICE_MAX_BYTES = int(_env("VOICE_MAX_BYTES", str(8 * 1024 * 1024)))

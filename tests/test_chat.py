@@ -104,13 +104,28 @@ def test_refs_and_merge(chat):
     assert len(ps) == 1 and ps[0]["people"] == 2
 
 
-def test_hold_offers_edit_and_force_sends(chat):
-    chat.box["hold"] = {"kind": "privacy", "why": "телефон", "fix": "без телефона"}
-    r = say(chat, 0, "мой номер 123").json()
-    assert r["held"]["fix"] == "без телефона" and get(chat)["msgs"] == []
-    assert "id" in say(chat, 0, "без телефона", force=True).json()
+def test_privacy_cannot_be_forced_but_insult_can(chat):
+    chat.box["hold"] = {"kind": "privacy", "why": "адрес", "fix": "у меня в районе"}
+    assert say(chat, 0, "Живу на Садовой, 5").json()["held"]["fix"] == "у меня в районе"
+    assert "held" in say(chat, 0, "Живу на Садовой, 5", force=True).json() and get(chat)["msgs"] == []
+    chat.box["hold"] = {"kind": "insult", "why": "грубо", "fix": ""}
+    assert "held" in say(chat, 0, "грубость").json()
+    assert "id" in say(chat, 0, "грубость", force=True).json()
+
+
+def test_no_check_no_send(chat):
     chat.box["hold"] = RuntimeError("модель легла")
-    assert "id" in say(chat, 0, "и так уйдёт").json()
+    r = say(chat, 0, "Живу на Садовой, 5")
+    assert r.status_code == 503 and "не отправлено" in r.json()["detail"] and get(chat)["msgs"] == []
+
+
+def test_hand_edited_position_is_checked_too(chat):
+    h = H(chat.p[0])
+    chat.post("/api/d/1/say", json={"text": "Моя мысль"}, headers=h)
+    d = chat.post("/api/d/1/summary", json={}, headers=h).json()
+    chat.box["hold"] = {"kind": "privacy", "why": "адрес", "fix": ""}
+    r = chat.post("/api/d/1/confirm", json={"id": d["id"], "theses": ["Живу на Садовой, 5"]}, headers=h)
+    assert r.status_code == 422 and get(chat)["msgs"] == []
 
 
 def test_detach_only_own_and_hide(chat):
@@ -268,6 +283,14 @@ def test_ai_talk_before_chat_keeps_answer_private(chat, monkeypatch):
     assert seen[-1][0] is False
 
 
+def test_only_fixed_instruction_is_cached():
+    from app import facil
+    blocks = facil._system(facil.before_chat_prompt())
+    assert "cache_control" in blocks[0] and "cache_control" not in blocks[1]
+    assert facil._system(facil.before_chat_prompt())[0] == blocks[0] and "Швейцария" in blocks[1]["text"]
+    assert len(facil._system(facil.SYSTEM_PLACE)) == 1
+
+
 def test_prompt_choice(monkeypatch):
     from app import facil
     got = []
@@ -282,3 +305,143 @@ def test_prompt_choice(monkeypatch):
     assert all(w in got[0] for w in facil.WAYS)
     last = {facil.before_chat_prompt().rsplit("\n- ", 1)[1] for _ in range(200)}
     assert len(last) == len(facil.WAYS)      # последним бывает любой вариант
+
+
+# --- одна позиция на человека ----------------------------------------------------------
+
+def by_text(p):
+    """«да…» и «нет…» — позиции, «потому: X» — довод за «Нет», остальное пусто."""
+    ids = {e["text"]: e["id"] for e in p["map"]}
+    out = []
+    for m in p["new"]:
+        t, places = m["text"].lower(), []
+        for w, name in (("да", "Да"), ("нет", "Нет")):
+            if t.startswith(w) and not m.get("position_unchanged"):
+                places = [{"element": ids[name]} if name in ids else {"new": "position", "ref": name, "text": name}]
+                if "потому" in t:
+                    places.append({"new": "argument", "position": ids.get(name, name), "side": "for", "text": m["text"].split(": ")[1]})
+        if m.get("position_unchanged"):
+            places = [{"new": "argument", "position": m["position_now"], "side": "against", "text": m["text"]},
+                      {"new": "position", "text": "лишняя"}]
+        out.append({"id": m["id"], "places": places})
+    return {"messages": out}
+
+
+def people(s):
+    return {p["text"]: p["people"] for p in s["map"]["positions"]}
+
+
+def ask_of(s):
+    return next((x["ask"] for x in s["states"].values() if "ask" in x), None)
+
+
+def shift(c, who, sid, yes):
+    return c.post("/api/d/1/chat/shift", json={"id": sid, "yes": yes}, headers=H(c.p[who]))
+
+
+def test_change_of_mind_needs_consent(chat):
+    chat.box["place"] = by_text
+    say(chat, 1, "нет, потому: некогда"); settled(chat)
+    say(chat, 0, "да, потому: мои налоги"); settled(chat)
+    say(chat, 0, "нет, вообще против")
+    s = settled(chat, 0)
+    assert people(s) == {"Да": 1, "Нет": 1} and s["map"]["moved"] == 0
+    a = ask_of(s)
+    assert (a["stage"], a["from"], a["to"]) == ("ask", "Да", "Нет")
+    assert ask_of(settled(chat, 1)) is None                       # другим вопрос не виден
+    assert shift(chat, 1, a["id"], True).status_code == 404       # и ответить за другого нельзя
+    assert shift(chat, 0, a["id"], True).status_code == 200
+    assert shift(chat, 0, a["id"], True).status_code == 409
+    s = settled(chat, 0)
+    pos = {p["text"]: p for p in s["map"]["positions"]}
+    assert people(s) == {"Да": 0, "Нет": 2} and s["map"]["moved"] == 1
+    assert pos["Нет"]["came"] == [{"id": pos["Да"]["id"], "n": 1}] and pos["Да"]["left"] == [{"id": pos["Нет"]["id"], "n": 1}]
+    assert pos["Да"]["for"][0]["text"] == "мои налоги" and pos["Да"]["for"][0]["people"] == 0
+    # причина и довод, который убедил
+    arg = pos["Нет"]["for"][0]["id"]
+    assert ask_of(s)["stage"] == "why"
+    r = chat.post("/api/d/1/chat/why", json={"id": a["id"], "reason": "правда некогда", "public": True, "convinced": arg}, headers=H(chat.p[0]))
+    assert r.status_code == 200
+    s = settled(chat, 1)
+    no = {p["text"]: p for p in s["map"]["positions"]}["Нет"]
+    assert no["reasons"][0]["text"] == "правда некогда" and no["for"][0]["convinced"] == 1
+    assert "nick" not in str(s["map"])                            # на карте только числа
+    # у того, кто ещё не выбрал позицию, чужих переходов нет
+    fresh = get(chat, 2)["map"]
+    assert fresh["moved"] == 0 and "правда некогда" not in str(fresh)
+    # вернулся обратно — передумавшим не считается, довод снова его
+    say(chat, 0, "да, всё-таки"); s = settled(chat, 0)
+    shift(chat, 0, ask_of(s)["id"], True)
+    s = settled(chat, 0)
+    assert people(s) == {"Да": 1, "Нет": 1} and s["map"]["moved"] == 0
+    assert {p["text"]: p for p in s["map"]["positions"]}["Да"]["for"][0]["people"] == 1
+
+
+def test_private_reason_stays_private(chat):
+    chat.box["place"] = by_text
+    say(chat, 0, "да"); settled(chat); say(chat, 0, "нет")
+    a = ask_of(settled(chat, 0)); shift(chat, 0, a["id"], True)
+    chat.post("/api/d/1/chat/why", json={"id": a["id"], "reason": "личное", "public": False}, headers=H(chat.p[0]))
+    assert "личное" not in str(settled(chat, 0)["map"]) and ask_of(settled(chat, 0)) is None
+
+
+def test_refusal_keeps_position_and_makes_argument(chat):
+    chat.box["place"] = by_text
+    say(chat, 0, "да"); settled(chat); say(chat, 0, "нет времени у людей")
+    a = ask_of(settled(chat, 0))
+    assert shift(chat, 0, a["id"], False).status_code == 200
+    s = settled(chat, 0)
+    assert people(s) == {"Да": 1} and ask_of(s) is None
+    assert s["map"]["positions"][0]["against"][0]["text"] == "нет времени у людей"
+
+
+def test_detach_removes_position_or_one_thought(chat):
+    chat.box["place"] = by_text
+    a = say(chat, 0, "да, потому: налоги").json()["id"]
+    s = settled(chat, 0)
+    els = s["states"][str(a)]["els"]
+    assert len(els) == 2
+    chat.post("/api/d/1/chat/detach", json={"id": a, "el": els[1]}, headers=H(chat.p[0]))
+    s = get(chat, 0)
+    assert s["states"][str(a)]["els"] == [els[0]] and people(s) == {"Да": 1} and s["map"]["positions"][0]["for"] == []
+    say(chat, 0, "нет"); assert ask_of(settled(chat, 0))
+    chat.post("/api/d/1/chat/detach", json={"id": a}, headers=H(chat.p[0]))
+    s = settled(chat, 0)
+    assert people(s) == {"Нет": 1} and ask_of(s) is None          # спрашивать больше не о чем
+
+
+def test_argument_under_question_survives(chat):
+    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [{"new": "question", "text": "Как быть с властью?"}]}]}
+    say(chat, 0, "как быть с властью?")
+    q = settled(chat)["map"]["questions"][0]["id"]
+    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [
+        {"element": q}, {"new": "argument", "question": q, "text": "У них танки"}]}]}
+    m = say(chat, 1, "Как быть с властью? У них танки").json()["id"]
+    s = settled(chat, 1)
+    assert len(s["map"]["questions"]) == 1 and s["map"]["questions"][0]["about"][0]["text"] == "У них танки"
+    assert len(s["states"][str(m)]["els"]) == 2
+
+
+def test_old_chat_gets_one_position_after_update(chat):
+    """База с прошлой версии: человек стоял в двух позициях сразу."""
+    from app import dialog_db as ddb, stance
+    chat.box["place"] = by_text
+    say(chat, 0, "да"); settled(chat); say(chat, 0, "нет"); settled(chat)
+
+    async def go():
+        await ddb._run("DELETE FROM d_chat_stance"); await ddb._run("DELETE FROM d_chat_shift")
+        await stance.init()
+        await stance.init()
+    chat.portal.call(go)
+    s = get(chat, 0)
+    assert people(s) == {"Да": 1} and ask_of(s)["to"] == "Нет"
+
+
+def test_plain_start_opens_current_dialog(chat):
+    out = private(chat, "/start", uid=555)[0]
+    assert "Вопрос?" in out["text"] and out["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"].endswith("/dialog?d=1")
+    assert "группу" in private(chat, "/group", uid=555)[0]["text"]
+    private(chat, "/access 1 invite")
+    assert "код" in private(chat, "/start", uid=555)[0]["text"]
+    private(chat, "/finish 1")
+    assert "группу" in private(chat, "/start", uid=555)[0]["text"]

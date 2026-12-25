@@ -4,7 +4,7 @@
 "use strict";
 
 const Talk = (() => {
-  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, loop: 0, sending: false };
+  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), loop: 0, sending: false };
   const list = () => $("talkMsgs"), pane = () => $("talkScroll");
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
@@ -108,7 +108,10 @@ const Talk = (() => {
       T.els.set(p.id, { text: p.text, chip: p.id });
       for (const s of ["for", "against"]) for (const a of p[s]) T.els.set(a.id, { text: a.text, chip: p.id, side: s });
     }
-    for (const q of r.map.questions) T.els.set(q.id, { text: q.text, chip: "q" });
+    for (const q of r.map.questions) {
+      T.els.set(q.id, { text: q.text, chip: "q" });
+      for (const a of q.about) T.els.set(a.id, { text: a.text, chip: "q", side: "about" });
+    }
     $("talkComposer").hidden = r.closed; $("talkClosed").hidden = !r.closed;
     $("talkPeople").textContent = r.map.people ? people(r.map.people) : "";
     drawStrip();
@@ -136,7 +139,7 @@ const Talk = (() => {
     takeMap(r);
     for (const id of T.msgs.keys()) {
       const a = was[id], b = r.states[id];
-      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join()) refresh(id);
+      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b)) refresh(id);
       else if (b.els.length) foot(id);      // формулировка на карте могла смениться
     }
     for (const m of fresh) { T.msgs.set(m.id, m); list().append(view(m)); }
@@ -179,23 +182,93 @@ const Talk = (() => {
     return box;
   }
 
+  const askKey = st => st && st.ask ? st.ask.id + st.ask.stage : "";
+
   function fillFoot(f, m, st) {
     f.replaceChildren();
     if (!st || st.s === "hidden") return;
-    for (const id of st.els) {
+    const on = st.els.filter(id => T.els.has(id)), mayFix = m.mine && st.s === "linked" && !T.closed;
+    for (const id of on) {
       const e = T.els.get(id);
-      if (e) f.append(el("button", { class: "onmap", type: "button", onclick: () => openMap(id) },
+      f.append(el("button", { class: "onmap", type: "button", onclick: () => openMap(id) },
         el("i", { class: "k " + (e.side || (e.chip === "q" ? "q" : "p")) }), el("span", null, e.text)));
+      // мыслей несколько — каждую можно снять отдельно
+      if (mayFix && on.length > 1) f.append(el("button", { class: "wrong", type: "button", onclick: () => detach(m.id, id) }, "Поняли не так"));
     }
+    if (st.ask && !T.closed) f.append(askPanel(st.ask));
     if (st.s === "pending") f.append(el("span", { class: "reading" }, "ИИ читает"));
     const row = el("div", { class: "row" });
     if (!T.closed) row.append(el("button", { type: "button", onclick: () => setReply(m) }, "Ответить"));
-    if (m.mine && st.s === "linked" && !T.closed) row.append(el("button", { type: "button", onclick: () => detach(m.id) }, "Поняли не так"));
+    if (mayFix && on.length < 2) row.append(el("button", { type: "button", onclick: () => detach(m.id) }, "Поняли не так"));
     row.append(el("span", null, "№" + m.id));
     f.append(row);
   }
 
-  function foot(id) { const n = node(id); if (n) fillFoot(n.querySelector(".tfoot"), T.msgs.get(id), T.states[id]); }
+  function foot(id) {
+    const n = node(id), f = n && n.querySelector(".tfoot");
+    // человек сейчас пишет причину под сообщением: не выбивать у него клавиатуру
+    if (!f || (f.contains(document.activeElement) && document.activeElement.tagName === "TEXTAREA" && askKey(T.states[id]) === T.typing)) return;
+    fillFoot(f, T.msgs.get(id), T.states[id]);
+  }
+
+  // --- «вы передумали?» — видит только сам человек ------------------------------------
+
+  /** Вопрос хранится целиком: перерисовка чата не должна стирать начатый ответ. */
+  function askPanel(a) {
+    const key = a.id + a.stage;
+    if (!T.panels.has(key)) T.panels.set(key, a.stage === "ask" ? askMoved(a) : askWhy(a, key));
+    return T.panels.get(key);
+  }
+
+  async function answerAsk(path, body, box) {
+    box.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    try {
+      const r = await api(path, { method: "POST", body });
+      if (r.held) { toast(`На карту так нельзя: ${r.held.why || "личные данные или оскорбление"}. Поправьте или оставьте при себе.`, 6000); return false; }
+      haptic("success");
+      if (document.activeElement && box.contains(document.activeElement)) document.activeElement.blur();
+      return true;
+    } catch (e) { toast(e.message, 5000); return false; }
+    finally { box.querySelectorAll("button").forEach(b => { b.disabled = false; }); }
+  }
+
+  function askMoved(a) {
+    const box = el("div", { class: "ask" });
+    const go = yes => answerAsk("/chat/shift", { id: a.id, yes }, box);
+    box.append(el("b", null, "Вы передумали?"),
+      el("p", null, `Ваша позиция: «${a.from}». Теперь: «${a.to}»?`),
+      el("div", { class: "acts" },
+        el("button", { class: "primary", type: "button", onclick: () => go(true) }, "Да, передумал(а)"),
+        el("button", { class: "secondary", type: "button", onclick: () => go(false) }, "Нет, позиция прежняя")),
+      el("p", { class: "only" }, "Этот вопрос видите только вы. Пока вы не ответили, позиция прежняя."));
+    return box;
+  }
+
+  function askWhy(a, key) {
+    const box = el("div", { class: "ask" }), t = el("textarea", { rows: 2, maxlength: 300, placeholder: "Можно не отвечать", "aria-label": "Почему передумали" });
+    t.addEventListener("focus", () => { T.typing = key; });
+    const byId = id => T.map.positions.find(p => p.id === id);
+    const args = [...((byId(a.to_id) || {}).for || []), ...((byId(a.from_id) || {}).against || [])]
+      .filter(x => x.msgs.some(id => !T.msgs.has(id) || !T.msgs.get(id).mine)).slice(0, 5);
+    let pick = null;
+    const pills = args.map(x => {
+      const b = el("button", { class: "pill", type: "button", "aria-pressed": "false" }, x.text);
+      b.onclick = () => {
+        pick = pick === x.id ? null : x.id;
+        pills.forEach((q, i) => q.setAttribute("aria-pressed", String(args[i].id === pick)));
+      };
+      return b;
+    });
+    const go = shown => answerAsk("/chat/why", { id: a.id, reason: t.value.trim(), public: shown, convinced: pick }, box);
+    box.append(...[el("b", null, `Вы теперь здесь: «${a.to}». Что изменило ваше мнение?`),
+      args.length ? el("p", null, "Чей-то довод?") : null, ...pills, t,
+      el("div", { class: "acts" },
+        el("button", { class: "primary", type: "button", onclick: () => (t.value.trim() ? go(true) : pick ? go(false) : t.focus()) }, "Показать на карте"),
+        el("button", { class: "secondary", type: "button", onclick: () => go(false) }, "Не показывать")),
+      el("p", { class: "only" }, "На карте причина стоит без ника. Довод, который вас убедил, получит +1.")].filter(Boolean));
+    autosize(t);
+    return box;
+  }
   function refresh(id) {
     if (T.states[id] && T.states[id].s === "hidden") { const n = node(id); if (n) n.replaceWith(view(T.msgs.get(id))); }
     else foot(id);
@@ -234,21 +307,22 @@ const Talk = (() => {
   function hold(h, boxId, inputId, again) {
     haptic("warning");
     const box = $(boxId), input = $(inputId);
-    box.replaceChildren(
-      el("b", null, h.kind === "privacy" ? "Стоп. По этому вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
+    box.replaceChildren(...[
+      el("b", null, h.kind === "privacy" ? "Это не отправить: по тексту вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
       h.why ? el("p", null, h.why) : null,
+      h.kind === "privacy" ? el("p", null, h.fix ? "Сообщения в чате не удаляются, поэтому личное лучше обобщить. Например, так:" : "Сообщения в чате не удаляются. Уберите личное и отправьте снова.") : null,
       h.fix ? el("p", { class: "fix" }, h.fix) : null,
       el("div", { class: "acts" },
         h.fix ? el("button", { class: "primary", type: "button", onclick: () => {
           input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
         } }, "Отправить так") : null,
         el("button", { class: "secondary", type: "button", onclick: () => { box.hidden = true; input.focus(); } }, "Поправлю сам"),
-        el("button", { class: "secondary", type: "button", onclick: () => again(true) }, "Оставить как есть")));
+        h.kind === "privacy" ? null : el("button", { class: "secondary", type: "button", onclick: () => again(true) }, "Оставить как есть"))].filter(Boolean));
     box.hidden = false;
   }
 
-  async function detach(id) {
-    try { await api("/chat/detach", { method: "POST", body: { id } }); toast("Мысль снята с карты. Можно написать её иначе."); }
+  async function detach(id, one) {
+    try { await api("/chat/detach", { method: "POST", body: { id, el: one || null } }); toast("Мысль снята с карты. Можно написать её иначе."); }
     catch (e) { toast(e.message); }
   }
 
@@ -280,23 +354,29 @@ const Talk = (() => {
 
   function drawMap() {
     const m = T.map, body = $("talkmapBody");
-    const src = x => el("button", { class: "src", type: "button", onclick: () => goTo(x.msgs[x.msgs.length - 1]) },
-      `${x.msgs.length} ${plural(x.msgs.length, "сообщение", "сообщения", "сообщений")} в чате`);
+    const src = (x, label) => x.msgs.length ? el("button", { class: "src", type: "button", onclick: () => goTo(x.msgs[x.msgs.length - 1]) },
+      label ? `${label}: ${x.msgs.length}` : `${x.msgs.length} ${plural(x.msgs.length, "сообщение", "сообщения", "сообщений")} в чате`) : null;
+    const name = id => (T.els.get(id) || { text: "другая позиция" }).text;
+    const move = (xs, word) => xs.map(x => el("span", null, `${word} «${name(x.id)}»: `, el("b", null, x.n)));
+    const moves = p => p.came.length || p.left.length ? el("div", { class: "moves" }, move(p.came, "Пришли из"), move(p.left, "Ушли в"),
+      p.reasons.length ? el("details", null, el("summary", null, "Почему передумали"), p.reasons.map(r => el("p", null, r.text))) : null) : null;
     const args = (p, side, title) => p[side].length ? el("div", { class: "side " + side }, el("h3", null, title),
-      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), src(a))))) : null;
+      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), a.convinced ? el("span", { class: "conv" }, `переубедил: ${a.convinced}`) : null, src(a))))) : null;
     const top = Math.max(1, m.people);
     const ps = [...m.positions].sort((a, b) => b.people - a.people || a.id - b.id);
     body.replaceChildren(el("p", { class: "question" }, S.info.question),
+      ...(m.moved ? [el("p", { class: "moved" }, plural(m.moved, "Передумал ", "Передумали ", "Передумали "), el("b", null, m.moved), ` из ${m.people}`)] : []),
       ...ps.map(p => el("article", { class: "pcard", "data-el": p.id },
         el("div", { class: "t" }, p.text),
         el("div", { class: "stat" }, el("span", null, el("b", null, p.people), ` из ${m.people} в чате`)),
         el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
-        args(p, "for", "За"), args(p, "against", "Против"),
-        p.msgs.length ? src(p) : null)));
+        moves(p), args(p, "for", "За"), args(p, "against", "Против"),
+        src(p, "Сообщения, где названа эта позиция"))));
     if (m.questions.length) body.append(el("article", { class: "pcard", "data-el": "q" }, el("div", { class: "t" }, "Открытые вопросы"),
-      m.questions.map(q => el("div", { class: "arg", "data-el": q.id }, el("b", null, "?"), el("div", null, el("p", null, q.text), src(q))))));
+      m.questions.map(q => el("div", { class: "arg", "data-el": q.id }, el("b", null, "?"), el("div", null, el("p", null, q.text), src(q),
+        q.about.map(a => el("div", { class: "about", "data-el": a.id }, el("p", null, a.text), src(a))))))));
     if (!ps.length && !m.questions.length) body.append(el("p", { class: "empty" }, "Карта пока пустая. Она растёт сама, когда люди пишут в чат."));
-    else body.append(el("p", { class: "hint" }, "ИИ раскладывает сообщения и может ошибиться. Если вас поняли не так, нажмите это под своим сообщением."));
+    else body.append(el("p", { class: "hint" }, "ИИ раскладывает сообщения и может ошибиться. Если вас поняли не так, нажмите «Поняли не так» под своим сообщением."));
   }
 
   // --- мысль летит из сообщения на карту ----------------------------------------------

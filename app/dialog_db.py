@@ -154,6 +154,10 @@ async def get_dialog(dialog_id: int) -> dict | None:
     return await _one("SELECT * FROM d_dialogs WHERE id=?", (dialog_id,))
 
 
+async def latest_open() -> dict | None:
+    return await _one("SELECT * FROM d_dialogs WHERE status='open' ORDER BY id DESC LIMIT 1")
+
+
 async def list_dialogs() -> list[dict]:
     return await _all("SELECT id, title, status, round, access, mode FROM d_dialogs ORDER BY id DESC LIMIT 30")
 

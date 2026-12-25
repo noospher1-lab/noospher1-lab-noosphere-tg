@@ -96,8 +96,8 @@ input:focus, textarea:focus { border-color: var(--btn); }
 .formulate { border: 0; border-radius: 12px; padding: 10px; background: var(--bg2); color: var(--link); font-weight: 600; cursor: pointer; }
 .formulate.ready { background: var(--btn); color: var(--btn-fg); }
 .inputrow { display: flex; gap: 8px; align-items: flex-end; }
-.inputrow textarea { flex: 1; max-height: 40vh; }
-.mic, .send { flex: none; width: 44px; height: 44px; border-radius: 50%; border: 0; cursor: pointer; display: grid; place-items: center;
+.inputrow textarea { flex: 1; min-height: 46px; max-height: 40vh; }
+.mic, .send { flex: none; margin-bottom: 1px; width: 44px; height: 44px; border-radius: 50%; border: 0; cursor: pointer; display: grid; place-items: center;
               background: var(--bg2) center/22px no-repeat; }
 .send { background-color: var(--btn); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='white' d='M3 20.5 21 12 3 3.5v6.6L15 12 3 13.9z'/%3E%3C/svg%3E"); }
 .send:disabled { opacity: .45; }
@@ -188,10 +188,20 @@ input:focus, textarea:focus { border-color: var(--btn); }
 .tmsg.me .tfoot { align-items: flex-end; }
 .onmap { display: flex; gap: 7px; align-items: baseline; border: 0; background: none; color: var(--fg); text-align: left; font-size: 13px; line-height: 1.3; padding: 2px 0; cursor: pointer; }
 .onmap .k { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--btn); }
-.onmap .k.for { background: var(--ok); } .onmap .k.against { background: var(--bad); } .onmap .k.q { background: var(--warn); }
+.onmap .k.for { background: var(--ok); } .onmap .k.against { background: var(--bad); } .onmap .k.q, .onmap .k.about { background: var(--warn); }
 .tfoot .row { display: flex; gap: 14px; font-size: 13px; color: var(--hint); }
 .tfoot .row button { border: 0; background: none; color: var(--hint); padding: 2px 0 4px; cursor: pointer; }
 .tfoot .row span { padding: 2px 0; opacity: .6; }
+.tfoot .wrong { border: 0; background: none; color: var(--hint); font-size: 13px; padding: 0 0 6px; cursor: pointer; align-self: flex-start; margin-left: 15px; }
+.ask { align-self: stretch; background: var(--bg2); border-radius: var(--r); padding: 12px 14px; margin: 4px 0; display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+.ask textarea { background: var(--bg); } .ask .only { color: var(--hint); font-size: 13px; }
+.ask .acts { display: flex; flex-direction: column; gap: 8px; } .ask .acts button { padding: 10px; } .ask .secondary { background: var(--bg); }
+.ask .pill { border: 1px solid var(--sep); border-radius: 10px; background: var(--bg); text-align: left; padding: 8px 10px; cursor: pointer; }
+.ask .pill[aria-pressed="true"] { border-color: var(--btn); box-shadow: inset 0 0 0 1px var(--btn); }
+.moved { font-size: 15px; } .moves { display: flex; flex-direction: column; gap: 3px; font-size: 14px; color: var(--hint); }
+.moves b { color: var(--fg); } .moves summary { cursor: pointer; color: var(--link); padding: 4px 0; } .moves details p { color: var(--fg); padding: 4px 0 4px 10px; border-left: 2px solid var(--sep); margin-bottom: 5px; }
+.conv { display: block; font-size: 13px; color: var(--ok); }
+.about { border-left: 2px solid var(--warn); padding-left: 9px; margin-top: 6px; }
 .reading { font-size: 13px; color: var(--hint); animation: blink 1.4s infinite; }
 .hot .bub, .pcard.hot, .arg.hot { box-shadow: 0 0 0 2px var(--btn); }
 #talkDown { position: absolute; right: 16px; bottom: 84px; border: 0; border-radius: 999px; background: var(--btn); color: var(--btn-fg); padding: 8px 14px; font-size: 14px; cursor: pointer; }

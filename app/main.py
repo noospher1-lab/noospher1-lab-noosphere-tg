@@ -82,7 +82,8 @@ async def setup_bot(bot):
             {"command": "help", "description": "Как это работает"},
         ])
         await bot.call("setMyCommands", scope={"type": "all_private_chats"}, commands=[
-            {"command": "start", "description": "Подключить карту к группе"},
+            {"command": "start", "description": "Начать обсуждение"},
+            {"command": "group", "description": "Подключить карту к группе"},
             {"command": "privacy", "description": "Как писать безопаснее"},
         ])
         for admin in config.ADMIN_IDS:
@@ -91,7 +92,8 @@ async def setup_bot(bot):
                 {"command": "new", "description": "Новое: /new Заголовок | Вопрос | Вводный текст"},
                 {"command": "round", "description": "Закрыть раунд: /round N"},
                 {"command": "dhelp", "description": "Все команды обсуждений"},
-                {"command": "start", "description": "Подключить карту к группе"},
+                {"command": "start", "description": "Начать обсуждение"},
+                {"command": "group", "description": "Подключить карту к группе"},
             ])
     except tg.TgError:
         log.warning("не удалось задать команды", exc_info=True)
@@ -310,7 +312,7 @@ async def on_private(msg: dict):
     if text.startswith("/privacy"):
         await send(msg["chat"]["id"], PRIVACY_TEXT)
         return
-    if not text.startswith("/start"):
+    if not text.startswith(("/start", "/group")):
         return
     me = state["me"]["username"]
     await send(msg["chat"]["id"],

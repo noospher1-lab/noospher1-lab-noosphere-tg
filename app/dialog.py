@@ -352,6 +352,12 @@ async def confirm(dialog_id: int, request: Request, x_pass: str | None = Header(
             raise HTTPException(400, "Нужно от одного до шести тезисов.")
         await ddb.save_draft(dialog_id, p["pid"], d["round"], theses)
         dr = await ddb.draft(dialog_id, p["pid"], d["round"])
+    if d["mode"] == "chat":      # позиция уйдёт в общий чат, правила те же, что у сообщения
+        from . import chat
+        held = await chat.check("\n".join(dr["theses"]))
+        if held and held["kind"] == "privacy":
+            raise HTTPException(422, f"По этому тексту вас или другого могут узнать: {held['why'] or 'личные данные'}. "
+                                     "Нажмите «Исправить вручную» и уберите это.")
     await ddb.confirm(dr["id"], dialog_id, p["pid"])
     if d["mode"] == "chat":      # одна карта на всех: позиция приходит на неё через чат
         from . import chat
@@ -558,7 +564,7 @@ def _gen_code() -> str:
 
 
 def open_button(dialog_id: int) -> dict:
-    return {"inline_keyboard": [[{"text": "Открыть обсуждение",
+    return {"inline_keyboard": [[{"text": "Ответить на вопрос",
                                   "web_app": {"url": f"{config.PUBLIC_URL}/dialog?d={dialog_id}"}}]]}
 
 
@@ -574,7 +580,9 @@ ADMIN_HELP = """Команды организатора:
 /finish N — закрыть последний раунд и завершить обсуждение
 /dialogs — список обсуждений
 /export N — все разговоры и ответы файлом (только на время теста)
-Ссылка для участников: t.me/{bot}?start=dN"""
+/group — подключить карту к группе
+Ссылка для участников: t.me/{bot}?start=dN
+Кто нажал «Старт» без ссылки, попадает в последнее открытое обсуждение."""
 
 
 async def handle_private(msg: dict, bot, me: dict, send) -> bool:
@@ -582,8 +590,12 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     text = (msg.get("text") or "").strip()
     uid = (msg.get("from") or {}).get("id")
     chat_id = msg["chat"]["id"]
-    if text.startswith("/start d") and text[8:].isdigit():
-        d = await ddb.get_dialog(int(text[8:]))
+    by_link = text.startswith("/start d") and text[8:].isdigit()
+    if by_link or text == "/start":
+        # просто «Старт», без ссылки, — человек попадает в открытое сейчас обсуждение
+        d = await ddb.get_dialog(int(text[8:])) if by_link else await ddb.latest_open()
+        if not d and not by_link:
+            return False
         if not d or (d["status"] == "draft" and uid not in config.ADMIN_IDS):
             await send(chat_id, "Это обсуждение не найдено или ещё не открыто.")
             return True
@@ -594,7 +606,8 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
                              "Другие видят ваши сообщения под случайным ником."
                              if d["mode"] == "chat" else
                              "Ответы видны другим только в опубликованной карте "
-                             "раунда, под псевдонимом не подписываются."),
+                             "раунда, под псевдонимом не подписываются.") +
+                            ("\n\nВход по кодам приглашения: код дал тот, кто вас позвал." if d["access"] == "invite" else ""),
                    markup=open_button(d["id"]), html=True)
         return True
     if not text.startswith("/") or uid not in config.ADMIN_IDS:
