@@ -54,6 +54,7 @@ function fit() {
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) {} },
 };
 
 // --- сеть ------------------------------------------------------------------------
@@ -143,7 +144,19 @@ async function obtainPass(code) {
   return hex(token) + "." + sig.toString(16);
 }
 
-const passKey = () => `noo-pass-${S.id}-${S.info.key_n.slice(0, 16)}`;
+/** В одном Телеграме бывает несколько аккаунтов, а память у них общая: у каждого своя ячейка для
+ * пропуска. Метка аккаунта считается и сравнивается только на телефоне, на сервер не уходит. */
+async function findPassKey() {
+  const base = `noo-pass-${S.id}-${S.info.key_n.slice(0, 16)}`;
+  const user = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
+  if (!user || !user.id) return base;
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${S.info.key_n}:${user.id}`));
+  const key = `${base}-${hex(new Uint8Array(h)).slice(0, 16)}`;
+  // пропуск из прошлой версии, без метки: достаётся аккаунту, который открыл первым
+  const old = store.get(base);
+  if (old && !store.get(key) && store.set(key, old)) store.del(base);
+  return key;
+}
 
 // --- голос -----------------------------------------------------------------------
 
@@ -258,7 +271,7 @@ async function getPass() {
   try {
     const pass = await obtainPass($("code").value.trim());
     S.pass = pass;
-    store.set(passKey(), pass);
+    store.set(S.passKey, pass);
     haptic("success");
     $("backupCode").textContent = pass;
     show("backup");
@@ -272,7 +285,7 @@ async function restore() {
   const code = $("restoreCode").value.replace(/\s+/g, "");
   if (!/^[0-9a-f]{64}\.[0-9a-f]+$/.test(code)) { toast("Код не похож на резервный. Скопируйте его целиком."); return; }
   S.pass = code;
-  try { await enter(); store.set(passKey(), code); toast("Вы вошли по резервному коду."); }
+  try { await enter(); store.set(S.passKey, code); toast("Вы вошли по резервному коду."); }
   catch (e) { S.pass = null; toast(e.message); }
 }
 
@@ -682,7 +695,8 @@ async function main() {
   }
   document.title = S.info.title;
   wire();
-  S.pass = store.get(passKey());
+  S.passKey = await findPassKey();
+  S.pass = store.get(S.passKey);
   if (S.pass) {
     try { await enter(); return; }
     catch (e) { if (e.status !== 401) { toast(e.message); } S.pass = null; }
