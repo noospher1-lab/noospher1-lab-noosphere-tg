@@ -481,8 +481,9 @@ const Talk = (() => {
   }
 
   function wire() {
-    $("firstSend").onclick = () => (T.own || !S.info.ai ? answer(false) : toAi());
-    autosize($("firstInput")); wireMic("firstMic", "firstInput");
+    const first = () => (T.own || !S.info.ai ? answer(false) : toAi());
+    $("firstSend").onclick = first;
+    autosize($("firstInput")); wireMic("firstMic", "firstInput", first);
     $("talkSend").onclick = () => send(false);
     $("talkInput").addEventListener("keydown", e => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); }
@@ -496,7 +497,7 @@ const Talk = (() => {
     $("talkAll").onclick = () => openMap();
     $("talkmapBack").onclick = () => show("talk");
     pane().addEventListener("scroll", () => { if (atEnd()) $("talkDown").hidden = true; }, { passive: true });
-    autosize($("talkInput")); wireMic("talkMic", "talkInput");
+    autosize($("talkInput")); wireMic("talkMic", "talkInput", () => send(false));
   }
 
   return { open, leave, wire, skipAi };

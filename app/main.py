@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
     await dialog_db.init()
     await chat.init()
     state["queue"] = asyncio.Queue()
-    tasks = [asyncio.create_task(update_consumer())]
+    tasks = [asyncio.create_task(update_consumer()), asyncio.create_task(dialog.voice.warm())]
     bot = make_bot()
     state["bot"] = bot
     if bot:

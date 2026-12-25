@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=7">
+<link rel="stylesheet" href="/static/dialog.css?v=8">
 </head>
 <body>
 <header id="top">
@@ -66,7 +66,7 @@
   <p class="hint" id="firstHint">Сначала ваше мнение. ИИ уточнит детали, а потом вы увидите, что ответили другие.</p>
   <div class="firstbox">
     <textarea id="firstInput" rows="5" maxlength="1500" placeholder="Что вы думаете и почему?" aria-labelledby="firstQuestion"></textarea>
-    <button type="button" class="mic" id="firstMic" aria-label="Сказать голосом" hidden></button>
+    <button type="button" class="mic" id="firstMic" aria-label="Зажмите и говорите" hidden></button>
   </div>
   <div class="holdbox" id="firstHold" role="alert" hidden></div>
   <button type="button" class="primary" id="firstSend">Ответить</button>
@@ -93,7 +93,7 @@
     <div id="talkReply" hidden><div><b id="talkReplyNick"></b><span id="talkReplyText"></span></div><button type="button" id="talkReplyX" aria-label="Не отвечать">×</button></div>
     <div class="inputrow">
       <textarea id="talkInput" rows="1" maxlength="1500" placeholder="Что вы думаете?"></textarea>
-      <button type="button" class="mic" id="talkMic" aria-label="Сказать голосом" hidden></button>
+      <button type="button" class="mic" id="talkMic" aria-label="Зажмите и говорите" hidden></button>
       <button type="button" class="send" id="talkSend" aria-label="Отправить"></button>
     </div>
   </div>
@@ -115,7 +115,7 @@
     <button type="button" class="link small" id="chatSkip" hidden>Отправить моими словами, без ИИ</button>
     <div class="inputrow">
       <textarea id="chatInput" rows="1" placeholder="Ваш ответ"></textarea>
-      <button type="button" class="mic" id="chatMic" aria-label="Сказать голосом" hidden></button>
+      <button type="button" class="mic" id="chatMic" aria-label="Зажмите и говорите" hidden></button>
       <button type="button" class="send" id="chatSend" aria-label="Отправить"></button>
     </div>
   </div>
@@ -132,7 +132,7 @@
   <button type="button" class="secondary" id="sumHand">Исправить вручную</button>
   <div id="fixBox" hidden>
     <label class="field"><span>Что понято неверно?</span>
-      <div class="inputrow"><textarea id="fixInput" rows="2"></textarea><button type="button" class="mic" id="fixMic" aria-label="Сказать голосом" hidden></button></div>
+      <div class="inputrow"><textarea id="fixInput" rows="2"></textarea><button type="button" class="mic" id="fixMic" aria-label="Зажмите и говорите" hidden></button></div>
     </label>
     <button type="button" class="primary" id="fixSend">Переформулировать</button>
   </div>
@@ -146,7 +146,7 @@
   <div id="stepPara">
     <h2>Перескажите своими словами</h2>
     <p class="hint">Как вы поняли эту позицию? Соглашаться не нужно, важно понять. Потом вы ответите.</p>
-    <div class="inputrow"><textarea id="paraInput" rows="3"></textarea><button type="button" class="mic" id="paraMic" aria-label="Сказать голосом" hidden></button></div>
+    <div class="inputrow"><textarea id="paraInput" rows="3"></textarea><button type="button" class="mic" id="paraMic" aria-label="Зажмите и говорите" hidden></button></div>
     <button type="button" class="primary" id="paraSend">Проверить</button>
   </div>
   <div id="paraResult" hidden></div>
@@ -157,7 +157,7 @@
       <button type="button" role="radio" data-v="partly" aria-checked="false">Частично</button>
       <button type="button" role="radio" data-v="disagree" aria-checked="false">Не согласен</button>
     </div>
-    <div class="inputrow"><textarea id="replyInput" rows="3" placeholder="Почему? Что важно добавить?"></textarea><button type="button" class="mic" id="replyMic" aria-label="Сказать голосом" hidden></button></div>
+    <div class="inputrow"><textarea id="replyInput" rows="3" placeholder="Почему? Что важно добавить?"></textarea><button type="button" class="mic" id="replyMic" aria-label="Зажмите и говорите" hidden></button></div>
     <button type="button" class="primary" id="replySend">Ответить</button>
   </div>
   <button type="button" class="link" id="cardSkip">Пропустить пока</button>
@@ -190,10 +190,11 @@
   <button type="button" class="primary" id="doneHome">На главную</button>
 </section>
 
+<div id="recBar" aria-live="polite" hidden></div>
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=7"></script>
-<script src="/static/dialog.js?v=7"></script>
+<script src="/static/chat.js?v=8"></script>
+<script src="/static/dialog.js?v=8"></script>
 </body>
 </html>

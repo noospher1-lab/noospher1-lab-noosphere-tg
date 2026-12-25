@@ -153,7 +153,8 @@ async def info(dialog_id: int):
     d = await _dialog(dialog_id)
     return {"id": d["id"], "title": d["title"], "question": d["question"], "intro": d["intro"],
             "status": d["status"], "round": d["round"], "access": d["access"], "mode": d["mode"],
-            "key_n": format(_key_n(d), "x"), "voice": voice.available(), "ai": facil.enabled()}
+            "key_n": format(_key_n(d), "x"), "voice": voice.available(), "voice_live": voice.live(),
+            "ai": facil.enabled()}
 
 
 @router.get("/api/d/{dialog_id}/map")
@@ -432,29 +433,43 @@ async def reply(dialog_id: int, request: Request, x_pass: str | None = Header(No
 
 # --- голос -----------------------------------------------------------------------
 
+_speaking: set[str] = set()       # чьи записи сейчас расшифровываются
+
+
 @router.post("/api/d/{dialog_id}/voice")
-async def voice_in(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
-    """Запись приходит в теле запроса и живёт только в памяти до расшифровки."""
+async def voice_in(dialog_id: int, request: Request, partial: int = 0, x_pass: str | None = Header(None)):
+    """Запись приходит в теле запроса и живёт только в памяти до расшифровки.
+    partial — черновик для показа, пока человек ещё говорит: не получился — не беда."""
     d = await _dialog(dialog_id)
     _writable(d)
-    await _me(d, x_pass)
+    pid = (await _me(d, x_pass))["pid"]
     if not voice.available():
-        raise HTTPException(503, "Голос на сервере выключен, напишите текстом.")
+        raise HTTPException(503, "Голос сейчас недоступен, напишите текстом.")
+    if partial and (pid in _speaking or not voice.live()):
+        return {"text": None}
+    if int(request.headers.get("content-length") or 0) > config.VOICE_MAX_BYTES:
+        raise HTTPException(413, "Запись слишком длинная.")
     audio = await request.body()
     if not audio:
         raise HTTPException(400, "Пустая запись.")
     if len(audio) > config.VOICE_MAX_BYTES:
         raise HTTPException(413, "Запись слишком длинная.")
+    _speaking.add(pid)
     try:
-        text = await voice.transcribe(audio)
-    except ValueError as e:
-        raise HTTPException(413, str(e).capitalize() + ".")
-    except Exception:
-        log.exception("расшифровка")
-        raise HTTPException(502, "Не получилось расшифровать запись. Попробуйте ещё раз или напишите.")
+        text = await voice.transcribe(audio, bool(partial))
+    except Exception as e:
+        if partial:
+            return {"text": None}
+        if isinstance(e, voice.Late):
+            raise HTTPException(504, "Не успел распознать. Попробуйте ещё раз или напишите.")
+        if isinstance(e, ValueError) and not config.VOICE_URL:
+            raise HTTPException(413, str(e).capitalize() + ".")
+        log.warning("расшифровка: %s", type(e).__name__)
+        raise HTTPException(502, "Не получилось распознать. Попробуйте ещё раз или напишите.")
     finally:
+        _speaking.discard(pid)
         del audio
-    if not text:
+    if not text and not partial:
         raise HTTPException(422, "В записи не слышно речи.")
     return {"text": text}
 

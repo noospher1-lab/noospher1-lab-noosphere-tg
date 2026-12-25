@@ -75,9 +75,14 @@ CHAT_CHECK_TIMEOUT = float(_env("CHAT_CHECK_TIMEOUT", "6"))  # проверка 
 CHAT_WAIT = float(_env("CHAT_WAIT", "20"))                # длинный опрос, секунд
 CHAT_PER_MINUTE = int(_env("CHAT_PER_MINUTE", "12"))
 CHAT_PER_HOUR = int(_env("CHAT_PER_HOUR", "80"))
-# Голос: расшифровка на этом же сервере (faster-whisper), запись наружу не уходит
-# и на диск не пишется. Пока выключен: на время первого теста только текст. VOICE=on включает.
-VOICE = _env("VOICE", "off") == "on"
+# Голос: расшифровка своей моделью (faster-whisper), сторонним сервисам запись не уходит
+# и на диск не пишется. VOICE_URL — адрес своего сервера с видеокартой
+# (voice_server/), с ним голос включён и текст виден прямо во время речи.
+# VOICE=on без адреса — расшифровка на процессоре этого сервера, медленнее.
+VOICE_URL = _env("VOICE_URL").rstrip("/")
+VOICE_KEY = _env("VOICE_KEY")
+VOICE = _env("VOICE", "on" if VOICE_URL else "off") == "on"
+VOICE_TIMEOUT = float(_env("VOICE_TIMEOUT", "10"))
 WHISPER_MODEL = _env("WHISPER_MODEL", "small")      # tiny | base | small | medium
 WHISPER_THREADS = int(_env("WHISPER_THREADS", "4"))
 VOICE_MAX_BYTES = int(_env("VOICE_MAX_BYTES", str(8 * 1024 * 1024)))

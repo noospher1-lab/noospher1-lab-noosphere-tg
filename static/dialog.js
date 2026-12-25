@@ -60,14 +60,14 @@ const store = {
 
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
-async function api(path, { method = "GET", body, headers = {}, raw } = {}) {
+async function api(path, { method = "GET", body, headers = {}, raw, signal } = {}) {
   const h = Object.assign({}, headers);
   if (S.pass) h["X-Pass"] = S.pass;
   let payload;
   if (raw) payload = raw;
   else if (body !== undefined) { payload = JSON.stringify(body); h["Content-Type"] = "application/json"; }
   let r;
-  try { r = await fetch(`/api/d/${S.id}${path}`, { method, headers: h, body: payload }); }
+  try { r = await fetch(`/api/d/${S.id}${path}`, { method, headers: h, body: payload, signal }); }
   catch (e) { throw new ApiError("Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.", 0); }
   let data = null;
   try { data = await r.json(); } catch (e) {}
@@ -147,8 +147,11 @@ const passKey = () => `noo-pass-${S.id}-${S.info.key_n.slice(0, 16)}`;
 
 // --- голос -----------------------------------------------------------------------
 
-const Rec = { media: null, chunks: [], btn: null, target: null, timer: null, started: 0, stream: null };
-const MAX_SEC = 240;
+// Как в Телеграме: зажал — говоришь, отпустил — ушло, сдвинул влево — отменил. Сообщения не
+// удаляются, а расшифровка ошибается, поэтому три секунды текст ещё можно остановить.
+
+const Rec = { on: false, held: false };
+const MAX_SEC = 240, LIVE_SEC = 60, SWIPE = 90, UNDO = 3000;
 
 function pickMime() {
   for (const t of ["audio/webm;codecs=opus", "audio/mp4", "audio/webm", "audio/ogg;codecs=opus"])
@@ -156,70 +159,144 @@ function pickMime() {
   return "";
 }
 
-function wireMic(btnId, textareaId) {
+/** send — что сделать с готовым текстом. Без него текст просто встаёт в поле. */
+function wireMic(btnId, inputId, send) {
   const btn = $(btnId);
   if (!S.info.voice || !window.MediaRecorder || !navigator.mediaDevices) return;
   btn.hidden = false;
-  btn.addEventListener("click", () => {
-    if (Rec.media && Rec.btn === btn) stopRec();
-    else if (!Rec.media) startRec(btn, $(textareaId));
+  const down = x => { if (!Rec.on && !Rec.busy) startRec(btn, $(inputId), send, x); };
+  btn.addEventListener("pointerdown", e => {
+    e.preventDefault();
+    try { btn.setPointerCapture(e.pointerId); } catch (err) {}
+    down(e.clientX);
   });
+  btn.addEventListener("pointermove", e => {
+    if (!Rec.on || Rec.btn !== btn) return;
+    const dx = Math.min(0, e.clientX - Rec.x);
+    btn.style.transform = `translateX(${Math.max(dx, -SWIPE)}px)`;
+    if (dx <= -SWIPE) { stopRec(false); haptic("warning"); toast("Запись отменена."); }
+  });
+  btn.addEventListener("pointerup", () => { if (Rec.btn === btn) stopRec(true); });
+  btn.addEventListener("pointercancel", () => { if (Rec.btn === btn) stopRec(false); });
+  btn.addEventListener("contextmenu", e => e.preventDefault());
+  btn.addEventListener("keydown", e => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); down(0); } });
+  btn.addEventListener("keyup", e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (Rec.btn === btn) stopRec(true); } });
 }
 
-async function startRec(btn, target) {
-  try {
-    Rec.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch (e) {
+function recBar(...kids) {
+  const bar = $("recBar"), r = Rec.btn.getBoundingClientRect();
+  bar.style.bottom = Math.max(70, innerHeight - r.top + 12) + "px";
+  bar.replaceChildren(...kids.filter(Boolean)); bar.hidden = false;
+}
+
+async function startRec(btn, target, send, x) {
+  dropUndo();
+  Object.assign(Rec, { on: true, held: true, btn, target, send, x, chunks: [], media: null, stream: null, started: 0 });
+  const run = Rec.run = {};
+  let stream;
+  const asked = Date.now();
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch (e) {
+    if (Rec.run === run) endRec();
     toast("Нет доступа к микрофону. Разрешите его в настройках или напишите текстом.");
     return;
   }
+  if (Rec.run !== run || !Rec.held) {        // пока телефон спрашивал разрешение, палец уже убрали
+    stream.getTracks().forEach(t => t.stop());
+    if (Rec.run === run) endRec();
+    if (Date.now() - asked > 600) toast("Микрофон включён. Теперь зажмите кнопку и говорите.");
+    else toast("Зажмите кнопку и говорите, потом отпустите.");
+    return;
+  }
   const mime = pickMime();
-  Rec.media = new MediaRecorder(Rec.stream, mime ? { mimeType: mime } : undefined);
-  Rec.chunks = []; Rec.btn = btn; Rec.target = target; Rec.started = Date.now();
-  Rec.media.ondataavailable = e => { if (e.data.size) Rec.chunks.push(e.data); };
-  Rec.media.onstop = onRecStop;
-  Rec.media.start();
-  btn.classList.add("rec"); btn.setAttribute("aria-label", "Остановить запись");
-  const tick = () => {
+  Rec.stream = stream; Rec.started = Date.now();
+  Rec.media = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  const chunks = Rec.chunks;
+  Rec.media.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  Rec.media.start(400);
+  btn.classList.add("rec"); haptic("success");
+  const time = el("b", { class: "time" }, "0:00"), live = el("p", { class: "live" });
+  recBar(el("div", { class: "line" }, time, el("span", null, "← сдвиньте, чтобы отменить")), live);
+  Rec.timer = setInterval(() => {
     const s = Math.floor((Date.now() - Rec.started) / 1000);
-    btn.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-    if (s >= MAX_SEC) stopRec();
-  };
-  tick(); Rec.timer = setInterval(tick, 500);
-  haptic("success");
+    time.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    if (s >= MAX_SEC) stopRec(true);
+  }, 250);
+  if (S.info.voice_live) showLive(run, chunks, Rec.media.mimeType, live);
 }
 
-function stopRec() {
-  if (!Rec.media) return;
+/** Черновик текста во время речи. Окончательный текст всё равно считается по всей записи. */
+async function showLive(run, chunks, type, box) {
+  const here = () => Rec.run === run && Rec.on;
+  while (here() && Date.now() - Rec.started < LIVE_SEC * 1000) {
+    await new Promise(f => setTimeout(f, 1000));
+    if (!here() || !chunks.length) continue;
+    try {
+      const r = await api("/voice?partial=1", { method: "POST", raw: new Blob(chunks, { type }), headers: { "Content-Type": type } });
+      if (here() && r.text) { box.textContent = r.text; box.scrollTop = box.scrollHeight; }
+    } catch (e) {}
+  }
+}
+
+function endRec() {
   clearInterval(Rec.timer);
-  try { Rec.media.stop(); } catch (e) {}
-  Rec.stream.getTracks().forEach(t => t.stop());
+  Rec.on = Rec.held = false;
+  if (Rec.btn) { Rec.btn.classList.remove("rec"); Rec.btn.style.transform = ""; }
 }
 
-async function onRecStop() {
-  const btn = Rec.btn, target = Rec.target;
-  const blob = new Blob(Rec.chunks, { type: Rec.media.mimeType || "audio/webm" });
-  Rec.media = null; Rec.chunks = [];
-  btn.classList.remove("rec"); btn.textContent = ""; btn.setAttribute("aria-label", "Сказать голосом");
-  if (blob.size < 1200) { toast("Запись слишком короткая."); return; }
-  btn.classList.add("wait"); btn.disabled = true;
-  busy("Расшифровываю запись…");
-  try {
-    const r = await api("/voice", { method: "POST", raw: blob, headers: { "Content-Type": blob.type } });
-    target.value = (target.value.trim() ? target.value.trim() + " " : "") + r.text;
-    target.dispatchEvent(new Event("input"));
-    target.focus();
-    toast("Проверьте расшифровку и поправьте, если нужно.");
-  } catch (e) { toast(e.message); }
-  finally { busy(""); btn.classList.remove("wait"); btn.disabled = false; }
+function stopRec(keep) {
+  if (!Rec.on) return;
+  Rec.held = false;
+  if (!Rec.media) return;                    // ещё ждём разрешения, startRec закончит сам
+  const media = Rec.media, stream = Rec.stream, chunks = Rec.chunks, long = Date.now() - Rec.started;
+  endRec();
+  $("recBar").hidden = true;
+  media.onstop = () => {
+    stream.getTracks().forEach(t => t.stop());
+    if (!keep) return;
+    if (long < 600) { toast("Зажмите кнопку и говорите, потом отпустите."); return; }
+    recognize(new Blob(chunks, { type: media.mimeType || "audio/webm" }));
+  };
+  media.stop();
 }
+
+async function recognize(blob) {
+  const btn = Rec.btn, stop = new AbortController(), t = setTimeout(() => stop.abort(), 25000 + blob.size / 8);
+  Rec.busy = true; btn.classList.add("wait");
+  recBar(el("p", { class: "live" }, "Распознаю…"));
+  try {
+    const r = await api("/voice", { method: "POST", raw: blob, headers: { "Content-Type": blob.type }, signal: stop.signal });
+    spoken(r.text);
+  } catch (e) {
+    // запись не пропадает: можно повторить, не говоря заново
+    recBar(el("p", null, stop.signal.aborted ? "Сервер не ответил." : e.message), el("div", { class: "acts" },
+      el("button", { class: "primary", type: "button", onclick: () => recognize(blob) }, "Ещё раз"),
+      el("button", { class: "secondary", type: "button", onclick: () => { $("recBar").hidden = true; } }, "Закрыть")));
+  } finally { clearTimeout(t); Rec.busy = false; btn.classList.remove("wait"); }
+}
+
+function spoken(text) {
+  const input = Rec.target, send = Rec.send;
+  input.value = (input.value.trim() ? input.value.trim() + " " : "") + text;
+  input.dispatchEvent(new Event("input"));
+  if (!send || !input.offsetParent) { $("recBar").hidden = true; return; }
+  const left = el("i", { class: "left" });
+  recBar(el("p", { class: "live" }, input.value), left,
+    el("button", { class: "secondary", type: "button", onclick: () => { dropUndo(); input.focus(); } }, "Стоп, поправлю"));
+  if (left.animate) left.animate([{ width: "100%" }, { width: "0%" }], { duration: UNDO, fill: "both" });
+  Rec.undo = setTimeout(() => { dropUndo(); send(); }, UNDO);
+}
+
+/** Не отправлять: текст остаётся в поле. */
+function dropUndo() { clearTimeout(Rec.undo); Rec.undo = null; $("recBar").hidden = true; }
 
 // --- навигация -------------------------------------------------------------------
 
 const ROOT = new Set(["home", "welcome"]);
 
 function show(name) {
-  if (Rec.media) stopRec();
+  if (Rec.on) stopRec(false);
+  if (Rec.undo) dropUndo();
   if (S.screen === "talk" || S.screen === "talkmap") { if (name !== "talk" && name !== "talkmap") Talk.leave(); }
   document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name; });
   S.screen = name;
@@ -661,7 +738,7 @@ function wire() {
   $("flyHome").onclick = loadHome;
   $("flyBox").onclick = Fly.skip;
   ["chatInput", "paraInput", "replyInput", "fixInput"].forEach(id => autosize($(id)));
-  wireMic("chatMic", "chatInput"); wireMic("paraMic", "paraInput");
+  wireMic("chatMic", "chatInput", sendChat); wireMic("paraMic", "paraInput");
   wireMic("replyMic", "replyInput"); wireMic("fixMic", "fixInput");
   if (tg) tg.BackButton.onClick(back);
   addEventListener("resize", fit);
