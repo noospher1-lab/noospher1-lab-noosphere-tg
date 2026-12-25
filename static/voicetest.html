@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Проверка голоса на телефоне</title>
+<style>
+:root { --bg:#fff; --fg:#15191d; --hint:#66717c; --box:#f0f2f4; --btn:#2d74da; --bad:#d8453d; --ok:#22804a; }
+@media (prefers-color-scheme: dark) { :root { --bg:#17212b; --fg:#eef1f4; --hint:#93a2b1; --box:#0f171f; --btn:#3f86e6; --bad:#f06a62; --ok:#4cc07c; } }
+* { box-sizing: border-box; } [hidden] { display: none !important; }
+body { margin: 0 auto; max-width: 560px; padding: 16px 16px 40px; background: var(--bg); color: var(--fg); font: 16px/1.45 system-ui, sans-serif; display: flex; flex-direction: column; gap: 14px; }
+h1 { font-size: 22px; margin: 0; } p { margin: 0; } .hint { color: var(--hint); font-size: 14px; }
+.box { background: var(--box); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--hint); }
+select, button { font: inherit; border-radius: 12px; border: 0; padding: 12px; } select { background: var(--bg); color: var(--fg); width: 100%; }
+button { background: var(--btn); color: #fff; font-weight: 600; } button:disabled { opacity: .45; }
+#rec { padding: 22px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; } #rec.on { background: var(--bad); }
+.say { font-size: 18px; font-weight: 500; } progress { width: 100%; accent-color: var(--btn); }
+.res b { font-variant-numeric: tabular-nums; } .good { color: var(--ok); } .bad { color: var(--bad); }
+</style></head><body>
+<h1>Голос прямо на телефоне</h1>
+<p class="hint">Звук не уходит с телефона. Из интернета один раз скачивается модель, лучше через Wi-Fi.</p>
+<div class="box"><p id="dev">Смотрю, что умеет телефон…</p>
+  <label>Модель<select id="model">
+    <option value="whisper-base">Маленькая: быстрее, ошибается чаще</option>
+    <option value="whisper-small" selected>Средняя: с неё и начните</option>
+    <option value="whisper-large-v3-turbo">Большая: точнее, но телефон может не потянуть</option></select></label>
+  <label>На чём считать<select id="device"><option value="webgpu">Видеочип (быстро)</option><option value="wasm">Процессор (медленно)</option></select></label>
+  <label>Язык речи<select id="lang"><option value="ru">Русский</option><option value="uk">Украинский</option><option value="bg">Болгарский</option><option value="en">Английский</option></select></label>
+  <button id="load" disabled>Загрузить модель</button>
+  <progress id="bar" max="1" value="0" hidden></progress><p id="state" class="hint" role="status"></p></div>
+<div class="box" id="talk" hidden>
+  <p class="hint" id="readHint">Прочитайте вслух:</p>
+  <p class="say" id="say">Я хочу сам решать, куда идут мои налоги. Депутаты приняли триста законов, и никто нас не спросил.</p>
+  <button id="rec">Зажмите и говорите</button>
+  <p class="hint">Хотите убедиться, что звук никуда не уходит? Включите авиарежим и запишите ещё раз.</p></div>
+<div id="out" style="display:flex;flex-direction:column;gap:10px"></div>
+<button id="copy" hidden>Скопировать результаты</button>
+<script src="/static/voicetest.js?v=1"></script>
+</body></html>

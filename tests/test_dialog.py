@@ -280,3 +280,9 @@ def test_start_link_and_correction(client):
     assert r.status_code == 200
     me = c.get(f"/api/d/{did}/me", headers=H(p)).json()
     assert me["statement"]["theses"] == ["Сам написал"] and me["draft"] is None
+
+
+def test_voicetest_page(client):
+    assert "Голос прямо на телефоне" in client.get("/voicetest").text
+    assert client.get("/voicetest/worker.js").headers["cross-origin-embedder-policy"] == "require-corp"
+    assert private(client, "/voicetest")[0]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://example.test/voicetest"

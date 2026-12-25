@@ -580,6 +580,7 @@ ADMIN_HELP = """Команды организатора:
 /finish N — закрыть последний раунд и завершить обсуждение
 /dialogs — список обсуждений
 /export N — все разговоры и ответы файлом (только на время теста)
+/voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
 Ссылка для участников: t.me/{bot}?start=dN
 Кто нажал «Старт» без ссылки, попадает в последнее открытое обсуждение."""
@@ -615,7 +616,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "dhelp"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "dhelp", "voicetest"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -645,6 +646,9 @@ async def _num_dialog(arg: str) -> tuple[dict, str]:
 async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
     if cmd == "dhelp":
         await send(chat_id, ADMIN_HELP.replace("{bot}", me["username"]))
+    elif cmd == "voicetest":
+        await send(chat_id, "Проверка: распознаёт ли ваш телефон речь сам, без сервера. Модель весит от 80 до 760 МБ, откройте по Wi-Fi.",
+                   markup={"inline_keyboard": [[{"text": "Проверить голос", "web_app": {"url": f"{config.PUBLIC_URL}/voicetest"}}]]})
     elif cmd == "new":
         parts = [x.strip() for x in arg.split("|")]
         if len(parts) < 2 or not parts[0] or not parts[1]:

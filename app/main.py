@@ -685,6 +685,20 @@ async def app_page():
     return FileResponse(STATIC / "map.html", headers={"Cache-Control": "no-cache"})
 
 
+# Проверка: тянет ли телефон распознавание речи сам, без сервера. Заголовки разрешают странице считать в несколько потоков.
+ISOLATED = {"Cache-Control": "no-cache", "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp"}
+
+
+@app.get("/voicetest")
+async def voicetest_page():
+    return FileResponse(STATIC / "voicetest.html", headers=ISOLATED)
+
+
+@app.get("/voicetest/worker.js")
+async def voicetest_worker():
+    return FileResponse(STATIC / "voicetest-worker.js", media_type="text/javascript", headers=ISOLATED)
+
+
 @app.get("/api/map")
 async def api_map(init: str = "", dev_chat: str | None = None, dev_user: int | None = None,
                   x_init_data: str | None = Header(None)):
