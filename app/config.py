@@ -68,6 +68,8 @@ DIALOG_TURNS_PER_ROUND = int(_env("DIALOG_TURNS_PER_ROUND", "40"))
 DIALOG_CHECKS_PER_ROUND = int(_env("DIALOG_CHECKS_PER_ROUND", "60"))
 # --- общий чат (app/chat.py) ---
 MODEL_CHAT_MAP = _env("MODEL_CHAT_MAP", MODEL_FACIL)      # раскладывает сообщения по карте
+CHAT_FIRST = _env("CHAT_FIRST", "1") == "1"               # чат открывается после своего ответа
+CHAT_FIRST_MIN = int(_env("CHAT_FIRST_MIN", "20"))        # знаков в первом ответе, чтобы не отделаться «+»
 CHAT_DEBOUNCE = float(_env("CHAT_DEBOUNCE", "2"))         # секунд ждать соседние сообщения
 CHAT_CHECK_TIMEOUT = float(_env("CHAT_CHECK_TIMEOUT", "6"))  # проверка перед отправкой, потом без неё
 CHAT_WAIT = float(_env("CHAT_WAIT", "20"))                # длинный опрос, секунд

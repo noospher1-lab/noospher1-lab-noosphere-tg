@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=3">
+<link rel="stylesheet" href="/static/dialog.css?v=5">
 </head>
 <body>
 <header id="top">
@@ -51,13 +51,26 @@
   <div id="homeHead"></div>
   <div class="block" id="talkBlock" hidden>
     <button type="button" class="primary" id="openTalk">Открыть общий чат</button>
-    <p class="hint">Все пишут под случайными никами. Мысли из чата сразу появляются на карте.</p>
+    <p class="hint">Сначала вы отвечаете на вопрос сами, потом открываются чат и карта. Все пишут под случайными никами.</p>
   </div>
   <div class="block" id="proposalsBlock" hidden><h2>Подтвердите</h2><div id="proposals"></div></div>
   <div class="block"><h2 id="posHead">Ваша позиция</h2><div id="myPosition"></div></div>
   <div class="block" id="queueBlock" hidden><h2>Позиции других</h2><div id="queueInfo"></div></div>
   <div class="block" id="roundsBlock" hidden><h2>Опубликованные карты</h2><div id="rounds" class="chips"></div></div>
   <button type="button" class="link small" id="showBackup">Показать резервный код</button>
+</section>
+
+<!-- первый ответ: чужих мнений человек ещё не видит -->
+<section id="first" class="screen" hidden>
+  <h1 id="firstQuestion"></h1>
+  <p class="hint" id="firstHint">Сначала ваше мнение. ИИ уточнит детали, а потом вы увидите, что ответили другие.</p>
+  <div class="firstbox">
+    <textarea id="firstInput" rows="5" maxlength="1500" placeholder="Что вы думаете и почему?" aria-labelledby="firstQuestion"></textarea>
+    <button type="button" class="mic" id="firstMic" aria-label="Сказать голосом" hidden></button>
+  </div>
+  <div class="holdbox" id="firstHold" role="alert" hidden></div>
+  <button type="button" class="primary" id="firstSend">Ответить</button>
+  <p class="hint center" id="firstCount"></p>
 </section>
 
 <!-- общий чат -->
@@ -75,7 +88,7 @@
   <button type="button" id="talkDown" hidden>Новые сообщения ↓</button>
   <div id="talkOff" hidden>Нет связи. Переподключаюсь…</div>
   <div class="composer" id="talkComposer">
-    <div id="talkHold" role="alert" hidden></div>
+    <div class="holdbox" id="talkHold" role="alert" hidden></div>
     <div id="talkReply" hidden><div><b id="talkReplyNick"></b><span id="talkReplyText"></span></div><button type="button" id="talkReplyX" aria-label="Не отвечать">×</button></div>
     <div class="inputrow">
       <textarea id="talkInput" rows="1" maxlength="1500" placeholder="Что вы думаете?"></textarea>
@@ -98,6 +111,7 @@
   <div class="messages" id="messages" aria-live="polite"></div>
   <div class="composer">
     <button type="button" class="formulate" id="formulate" hidden>Сформулировать мою позицию</button>
+    <button type="button" class="link small" id="chatSkip" hidden>Отправить моими словами, без ИИ</button>
     <div class="inputrow">
       <textarea id="chatInput" rows="1" placeholder="Напишите или скажите голосом"></textarea>
       <button type="button" class="mic" id="chatMic" aria-label="Сказать голосом" hidden></button>
@@ -178,7 +192,7 @@
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=3"></script>
-<script src="/static/dialog.js?v=3"></script>
+<script src="/static/chat.js?v=5"></script>
+<script src="/static/dialog.js?v=5"></script>
 </body>
 </html>

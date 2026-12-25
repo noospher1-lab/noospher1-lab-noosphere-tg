@@ -388,6 +388,8 @@ function renderMessages(turns) {
   for (const t of turns) box.append(el("div", { class: "msg " + t.role }, t.text));
   const userSaid = turns.some(t => t.role === "user");
   $("formulate").hidden = !userSaid;
+  $("formulate").textContent = S.gate ? "Готово, открыть чат" : "Сформулировать мою позицию";
+  $("chatSkip").hidden = !(S.gate && userSaid);
   requestAnimationFrame(() => { $("chat").scrollTop = $("chat").scrollHeight; });
 }
 
@@ -469,7 +471,7 @@ async function confirmSummary() {
   let cards;
   try {
     await api("/confirm", { method: "POST", body });
-    if (S.info.mode === "chat") { busy(""); haptic("success"); Talk.open(); return; }
+    if (S.info.mode === "chat") { busy(""); haptic("success"); S.gate = false; Talk.open(); return; }
     cards = await freshCards();
   } catch (e) { toast(e.message); return; }
   finally { busy(""); }
@@ -622,6 +624,7 @@ function wire() {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendChat(); }
   });
   $("formulate").onclick = () => formulate(null);
+  $("chatSkip").onclick = Talk.skipAi;
   $("sumYes").onclick = confirmSummary;
   $("sumFix").onclick = () => { $("fixBox").hidden = false; $("fixInput").focus(); };
   $("fixSend").onclick = () => {

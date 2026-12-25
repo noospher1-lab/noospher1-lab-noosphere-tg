@@ -1,6 +1,8 @@
 """Общий чат обсуждения: люди пишут под никами и видят друг друга, карта растёт рядом.
 
 - Вход тот же, что в обсуждение: слепой пропуск. В чате виден только ник.
+- Сначала человек сам отвечает на вопрос. До этого сервер не отдаёт ему ни сообщений,
+  ни карты, только число ответивших: чужое мнение не должно подсказать своё.
 - Перед отправкой быстрая модель смотрит, не выдаёт ли человек себя и нет ли
   личного оскорбления, и предлагает правку. Решает человек. Мат сам по себе не повод.
   Проверка не ответила — сообщение уходит без неё: чат важнее.
@@ -36,6 +38,7 @@ CREATE TABLE IF NOT EXISTS d_chat (
     hour       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS d_chat_d ON d_chat (dialog_id, id);
+CREATE INDEX IF NOT EXISTS d_chat_p ON d_chat (dialog_id, pid, id);
 CREATE TABLE IF NOT EXISTS d_chat_els (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     dialog_id  INTEGER NOT NULL,
@@ -132,7 +135,8 @@ async def _state(did: int, pid: str, first: int) -> dict:
     return {r["id"]: {"s": r["state"], "els": els.get(r["id"], [])} for r in rows}
 
 
-SELECT = ("SELECT m.id, m.pid, m.text, m.state, m.via_ai, p.nick, r.id AS rid, r.text AS rtext, r.state AS rstate, "
+FIRST = "(m.id = (SELECT MIN(f.id) FROM d_chat f WHERE f.dialog_id=m.dialog_id AND f.pid=m.pid))"
+SELECT = (f"SELECT m.id, m.pid, m.text, m.state, m.via_ai, {FIRST} AS first, p.nick, r.id AS rid, r.text AS rtext, r.state AS rstate, "
           "rp.nick AS rnick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
           "LEFT JOIN d_chat r ON r.id=m.parent_id "
           "LEFT JOIN d_participants rp ON rp.dialog_id=r.dialog_id AND rp.pid=r.pid WHERE m.dialog_id=? ")
@@ -140,7 +144,7 @@ HIDDEN = "Сообщение скрыто организатором."
 
 
 def _msg(r: dict, pid: str) -> dict:
-    return {"id": r["id"], "nick": r["nick"], "mine": r["pid"] == pid, "via_ai": bool(r["via_ai"]),
+    return {"id": r["id"], "nick": r["nick"], "mine": r["pid"] == pid, "via_ai": bool(r["via_ai"]), "first": bool(r["first"]),
             "text": HIDDEN if r["state"] == "hidden" else r["text"],
             "reply": {"id": r["rid"], "nick": r["rnick"],
                       "text": HIDDEN if r["rstate"] == "hidden" else r["rtext"][:140]} if r["rid"] else None}
@@ -156,11 +160,22 @@ async def _enter(dialog_id: int, x_pass: str | None) -> tuple[dict, dict]:
     return d, p
 
 
+async def _answered(did: int, pid: str) -> bool:
+    return not config.CHAT_FIRST or await has_posted(did, pid)
+
+
+async def has_posted(did: int, pid: str) -> bool:
+    return bool(await ddb._one("SELECT 1 FROM d_chat WHERE dialog_id=? AND pid=? LIMIT 1", (did, pid)))
+
+
 @router.get("/api/d/{dialog_id}/chat")
 async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, v: int = 0,
                x_pass: str | None = Header(None)):
     """Без параметров — последние сообщения и карта. after+v — ждать нового. before — более ранние."""
     d, p = await _enter(dialog_id, x_pass)
+    if d["status"] != "closed" and not await _answered(dialog_id, p["pid"]):
+        n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=?", (dialog_id,))
+        return {"gate": True, "answered": n["n"]}
     if before:
         rows = await ddb._all(SELECT + "AND m.id<? ORDER BY m.id DESC LIMIT ?", (dialog_id, before, PAGE))
         rows.reverse()
@@ -212,6 +227,11 @@ async def send(dialog_id: int, request: Request, x_pass: str | None = Header(Non
     b = await dialog._body(request)
     text = dialog._text(b, "text", MAX_LEN)
     parent = b.get("parent_id")
+    if not await _answered(dialog_id, p["pid"]):
+        if parent is not None:
+            raise HTTPException(403, "Сначала ответьте на вопрос сами.")
+        if len(text) < config.CHAT_FIRST_MIN:
+            raise HTTPException(400, "Добавьте пару слов: почему вы так думаете?")
     if parent is not None and not (isinstance(parent, int) and await ddb._one(
             "SELECT 1 FROM d_chat WHERE id=? AND dialog_id=?", (parent, dialog_id))):
         raise HTTPException(400, "Сообщение, на которое вы отвечаете, не найдено.")
@@ -255,7 +275,7 @@ async def hide(did: int, mid: int) -> bool:
 
 
 async def export(did: int) -> dict:
-    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.text, m.via_ai, m.state FROM d_chat m "
+    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.text, m.via_ai, " + FIRST + " AS first, m.state FROM d_chat m "
                                        "JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
                                        "WHERE m.dialog_id=? ORDER BY m.id", (did,)),
             "map": await build_map(did)}

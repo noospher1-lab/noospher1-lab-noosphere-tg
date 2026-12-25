@@ -14,15 +14,70 @@ const Talk = (() => {
   // --- вход и обновления ----------------------------------------------------------
 
   async function open() {
+    const my = ++T.loop;
+    if (!T.map) busy("Открываю чат…");
+    let r;
+    try { r = await api("/chat"); }
+    catch (e) { toast(e.message, 5000); return; }
+    finally { busy(""); }
+    if (my !== T.loop) return;
+    S.gate = !!r.gate;
+    if (r.gate) { gate(r.answered); return; }
     show("talk");
     $("talkInput").dispatchEvent(new Event("input"));     // высота поля считается, только когда оно видно
-    const my = ++T.loop;
     $("talkQuestion").textContent = S.info.question;
-    if (!T.map) busy("Открываю чат…");
-    try { reset(await api("/chat")); }
-    catch (e) { toast(e.message, 5000); if (e.status === 401) return; }
-    finally { busy(""); }
+    reset(r);
     poll(my);
+  }
+
+  /** Первый ответ: сервер пока не отдаёт ни чат, ни карту. */
+  function gate(answered) {
+    if (S.history.some(t => t.role === "user")) { resume(); return; }     // уже ответил, разговор не закончен
+    $("firstQuestion").textContent = S.info.question;
+    $("firstCount").textContent = answered ? `Уже ответили: ${people(answered)}` : "Вы отвечаете первым.";
+    show("first");
+    $("firstInput").dispatchEvent(new Event("input"));
+  }
+
+  function resume() {
+    $("chatQuestion").textContent = S.info.question;
+    show("chat"); renderMessages(S.history);
+  }
+
+  /** Первый ответ уходит к ИИ: он уточнит детали и ответит на вопросы. В чат пока ничего не попадает. */
+  function toAi() {
+    const text = $("firstInput").value.trim();
+    if (!text) { $("firstInput").focus(); return; }
+    $("firstInput").value = ""; $("firstHold").hidden = true;
+    S.history = []; resume();
+    $("chatInput").value = text;
+    sendChat();
+  }
+
+  /** Без ИИ: в чат уходят собственные слова человека, с обычной проверкой перед отправкой. */
+  function skipAi() {
+    $("firstQuestion").textContent = S.info.question;
+    $("firstCount").textContent = "";
+    show("first");
+    $("firstInput").value = S.history.filter(t => t.role === "user").map(t => t.text).join("\n").slice(0, 1500);
+    $("firstInput").dispatchEvent(new Event("input"));
+    $("firstSend").textContent = "Отправить в чат";
+    T.own = true;
+  }
+
+  async function answer(force) {
+    const input = $("firstInput"), text = input.value.trim(), btn = $("firstSend");
+    if (T.sending) return;
+    if (!text) { input.focus(); return; }
+    T.sending = true; btn.disabled = true; $("firstHold").hidden = true;
+    btn.textContent = "Отправляю…";
+    try {
+      const r = await api("/chat", { method: "POST", body: { text, force: !!force } });
+      if (r.held) { hold(r.held, "firstHold", "firstInput", answer); return; }
+      input.value = ""; T.own = false; haptic("success");
+      await open();
+    } catch (e) { toast(e.message, 5000); }
+    finally { T.sending = false; btn.disabled = false; btn.textContent = T.own ? "Отправить в чат" : "Ответить"; }
   }
 
   function leave() { T.loop++; }
@@ -117,7 +172,7 @@ const Talk = (() => {
         m.mine ? null : el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.nick),
         m.reply ? el("button", { class: "quote", type: "button", onclick: () => goTo(m.reply.id) },
           el("b", null, m.reply.nick), el("span", null, m.reply.text)) : null,
-        m.via_ai ? el("span", { class: "via" }, "позиция, собранная с ИИ") : null,
+        m.via_ai || m.first ? el("span", { class: "via" }, [m.first && "первый ответ, ещё без чужих мнений", m.via_ai && "собран с ИИ"].filter(Boolean).join(" · ")) : null,
         el("div", { class: "txt" }, hidden ? "Сообщение скрыто организатором." : m.text)),
       el("div", { class: "tfoot" }));
     fillFoot(box.lastChild, m, T.states[m.id]);
@@ -170,25 +225,25 @@ const Talk = (() => {
     $("talkSend").classList.add("wait");
     try {
       const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, force: !!force } });
-      if (r.held) { hold(r.held); return; }
+      if (r.held) { hold(r.held, "talkHold", "talkInput", send); return; }
       input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
     } catch (e) { toast(e.message, 5000); }
     finally { T.sending = false; $("talkSend").disabled = false; $("talkSend").classList.remove("wait"); }
   }
 
-  function hold(h) {
+  function hold(h, boxId, inputId, again) {
     haptic("warning");
-    const box = $("talkHold");
+    const box = $(boxId), input = $(inputId);
     box.replaceChildren(
       el("b", null, h.kind === "privacy" ? "Стоп. По этому вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
       h.why ? el("p", null, h.why) : null,
       h.fix ? el("p", { class: "fix" }, h.fix) : null,
       el("div", { class: "acts" },
         h.fix ? el("button", { class: "primary", type: "button", onclick: () => {
-          $("talkInput").value = h.fix; $("talkInput").dispatchEvent(new Event("input")); send(true);
+          input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
         } }, "Отправить так") : null,
-        el("button", { class: "secondary", type: "button", onclick: () => { box.hidden = true; $("talkInput").focus(); } }, "Поправлю сам"),
-        el("button", { class: "secondary", type: "button", onclick: () => send(true) }, "Оставить как есть")));
+        el("button", { class: "secondary", type: "button", onclick: () => { box.hidden = true; input.focus(); } }, "Поправлю сам"),
+        el("button", { class: "secondary", type: "button", onclick: () => again(true) }, "Оставить как есть")));
     box.hidden = false;
   }
 
@@ -299,6 +354,8 @@ const Talk = (() => {
   }
 
   function wire() {
+    $("firstSend").onclick = () => (T.own || !S.info.ai ? answer(false) : toAi());
+    autosize($("firstInput")); wireMic("firstMic", "firstInput");
     $("talkSend").onclick = () => send(false);
     $("talkInput").addEventListener("keydown", e => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); }
@@ -312,5 +369,5 @@ const Talk = (() => {
     autosize($("talkInput")); wireMic("talkMic", "talkInput");
   }
 
-  return { open, leave, wire };
+  return { open, leave, wire, skipAi };
 })();

@@ -13,6 +13,7 @@ def chat(client, monkeypatch):  # noqa: F811
     from app import config, facil
     monkeypatch.setattr(config, "CHAT_DEBOUNCE", 0.0)
     monkeypatch.setattr(config, "CHAT_WAIT", 3.0)
+    monkeypatch.setattr(config, "CHAT_FIRST", False)     # первый ответ проверяется отдельно, ниже
     box = {"place": None, "hold": None, "calls": []}
 
     async def place(payload):
@@ -195,3 +196,89 @@ def test_old_database_gets_mode_column(tmp_path):
         assert (await ddb.get_dialog(1))["mode"] == "rounds"
         await db.close()
     asyncio.run(go())
+
+
+def test_nothing_is_visible_before_own_answer(chat, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "CHAT_FIRST", True)
+    assert get(chat, 0) == {"gate": True, "answered": 0}
+    secret = "Хочу решать сам, потому что живу здесь"
+    a = say(chat, 0, secret).json()["id"]
+    settled(chat, 0)
+    for q in ("", "?v=1&after=0", "?before=999", "?first=1&v=5"):
+        assert get(chat, 1, q) == {"gate": True, "answered": 1}
+    assert "живу здесь" not in chat.get("/api/d/1/me", headers=H(chat.p[1])).text
+    assert "живу здесь" not in chat.get("/api/d/1/map", headers=H(chat.p[1])).text
+    assert say(chat, 1, "Отвечаю на чужое сообщение сразу", parent_id=a).status_code == 403
+    assert say(chat, 1, "да").status_code == 400
+    b = say(chat, 1, "Пусть решают специалисты, мне некогда").json()["id"]
+    s = settled(chat, 1)
+    assert [m["id"] for m in s["msgs"]] == [a, b] and all(m["first"] for m in s["msgs"])
+    say(chat, 1, "да", parent_id=a)
+    assert [m["first"] for m in settled(chat, 1)["msgs"]] == [True, True, False]
+
+
+def test_held_first_answer_does_not_open_chat(chat, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "CHAT_FIRST", True)
+    chat.box["hold"] = {"kind": "privacy", "why": "имя", "fix": "без имени"}
+    assert "held" in say(chat, 0, "Я Иван Петров и хочу решать сам").json()
+    assert get(chat, 0)["gate"]
+
+
+def test_position_from_facilitator_opens_chat(chat, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "CHAT_FIRST", True)
+    h = H(chat.p[0])
+    chat.post("/api/d/1/start", headers=h)
+    chat.post("/api/d/1/say", json={"text": "Моя мысль"}, headers=h)
+    assert get(chat, 0)["gate"]
+    d = chat.post("/api/d/1/summary", json={}, headers=h).json()
+    chat.post("/api/d/1/confirm", json={"id": d["id"]}, headers=h)
+    assert get(chat, 0)["msgs"][0]["first"]
+
+
+def test_closed_chat_is_readable_without_answer(chat, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "CHAT_FIRST", True)
+    say(chat, 0, "Хочу решать сам, потому что живу здесь")
+    private(chat, "/finish 1")
+    assert get(chat, 1)["closed"]
+
+
+def test_ai_talk_before_chat_keeps_answer_private(chat, monkeypatch):
+    from app import config, facil
+    monkeypatch.setattr(config, "CHAT_FIRST", True)
+    seen = []
+    real = facil.facilitate
+
+    async def spy(d, history, previous):
+        seen.append((d.get("before_chat"), [t["role"] for t in history]))
+        return await real(d, history, previous)
+    monkeypatch.setattr(facil, "facilitate", spy)
+    h = H(chat.p[0])
+    r = chat.post("/api/d/1/say", json={"text": "Хотел бы, но не знаю как"}, headers=h)     # без /start: первым говорит человек
+    assert r.status_code == 200 and seen == [(True, ["user"])]
+    say(chat, 1, "Пусть решают специалисты, мне некогда")
+    assert "не знаю как" not in str(settled(chat, 1)) and get(chat, 0)["gate"]
+    d = chat.post("/api/d/1/summary", json={}, headers=h).json()
+    chat.post("/api/d/1/confirm", json={"id": d["id"]}, headers=h)
+    assert len(get(chat, 0)["msgs"]) == 2
+    chat.post("/api/d/1/say", json={"text": "ещё"}, headers=h)
+    assert seen[-1][0] is False
+
+
+def test_prompt_choice(monkeypatch):
+    from app import facil
+    got = []
+
+    async def ask(system, messages, max_tokens, model=None):
+        got.append(system)
+        return {"reply": "ок", "ready": True}
+    monkeypatch.setattr(facil, "_ask", ask)
+    for flag in (True, False):
+        asyncio.run(facil.facilitate({"question": "?", "before_chat": flag}, [{"role": "user", "text": "а"}], None))
+    assert "СПРАВКА" in got[0] and "СПРАВКА" not in got[1]
+    assert all(w in got[0] for w in facil.WAYS)
+    last = {facil.before_chat_prompt().rsplit("\n- ", 1)[1] for _ in range(200)}
+    assert len(last) == len(facil.WAYS)      # последним бывает любой вариант

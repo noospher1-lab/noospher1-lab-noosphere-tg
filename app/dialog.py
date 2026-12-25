@@ -308,6 +308,9 @@ async def say(dialog_id: int, request: Request, x_pass: str | None = Header(None
     await ddb.add_turn(dialog_id, pid, rnd, "user", text)
     history = [{"role": t["role"], "text": t["text"]} for t in await ddb.turns(dialog_id, pid, rnd)]
     st = await ddb.current_statement(dialog_id, pid)
+    if d["mode"] == "chat":
+        from . import chat
+        d = dict(d, before_chat=not await chat.has_posted(dialog_id, pid))
     out = await _ai(facil.facilitate(d, history, st["theses"] if st else None))
     await ddb.add_turn(dialog_id, pid, rnd, "facilitator", out["reply"])
     return out
@@ -587,7 +590,8 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
         await send(chat_id, f"<b>{_esc(d['title'])}</b>\n\n{_esc(d['question'])}\n\n"
                             "Обсуждение анонимное: вы получите пропуск, который сервер не может связать "
                             "с вашим аккаунтом Telegram. " +
-                            ("В чате другие видят ваши сообщения под случайным ником."
+                            ("Сначала вы сами отвечаете на вопрос, потом открывается общий чат. "
+                             "Другие видят ваши сообщения под случайным ником."
                              if d["mode"] == "chat" else
                              "Ответы видны другим только в опубликованной карте "
                              "раунда, под псевдонимом не подписываются."),
