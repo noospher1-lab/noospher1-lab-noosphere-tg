@@ -445,3 +445,37 @@ def test_plain_start_opens_current_dialog(chat):
     assert "код" in private(chat, "/start", uid=555)[0]["text"]
     private(chat, "/finish 1")
     assert "группу" in private(chat, "/start", uid=555)[0]["text"]
+
+
+def test_reply_to_part_is_verbatim(chat):
+    chat.box["place"] = lambda p: {"messages": []}
+    a = say(chat, 0, "Налоги растут.\nА дороги (всё) хуже").json()["id"]
+    r = say(chat, 1, "Это неправда", parent_id=a, quote="растут. А дороги (всё)")
+    assert r.status_code == 200
+    s = settled(chat, 2)
+    assert s["msgs"][1]["reply"]["part"] and s["msgs"][1]["reply"]["text"] == "растут.\nА дороги (всё)"
+    assert chat.box["calls"][-1]["new"][-1]["reply_to"]["quote"] == "растут.\nА дороги (всё)"
+    for bad in ("Налоги падают", ".*", "x" * 301):
+        assert say(chat, 1, "Нет", parent_id=a, quote=bad).status_code in (400, 413)
+    assert say(chat, 1, "Нет", quote="Налоги").status_code == 400        # цитата без сообщения
+    private(chat, f"/hide 1 {a}")
+    assert "дороги" not in str(get(chat, 2)["msgs"])                     # скрыли исходное — пропала и цитата
+    assert say(chat, 1, "Нет", parent_id=a, quote="Налоги").status_code == 400
+
+
+def test_objection_stands_under_argument(chat):
+    chat.box["place"] = by_text
+    say(chat, 0, "да, потому: налоги выросли вдвое"); s = settled(chat)
+    arg = s["map"]["positions"][0]["for"][0]["id"]
+    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [
+        {"new": "argument", "argument": arg, "side": "false", "text": "Выросли на 10%"},
+        {"new": "argument", "argument": arg, "side": "чушь", "text": "Есть сомнение"}]}]}
+    say(chat, 1, "Неправда, на 10%")
+    s = settled(chat)
+    assert people(s) == {"Да": 1}                                         # возражение позицию не меняет
+    assert [(o["side"], o["text"]) for o in s["map"]["positions"][0]["for"][0]["objections"]] == \
+        [("false", "Выросли на 10%"), ("doubt", "Есть сомнение")]
+    chat.box["place"] = lambda p: {"messages": []}
+    say(chat, 2, "ещё"); settled(chat)
+    assert {"id": s["map"]["positions"][0]["for"][0]["objections"][0]["id"], "type": "argument", "text": "Выросли на 10%",
+            "argument": arg, "side": "false"} in chat.box["calls"][-1]["map"]

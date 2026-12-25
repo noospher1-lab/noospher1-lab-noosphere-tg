@@ -101,16 +101,21 @@ const Talk = (() => {
     }
   }
 
+  function keepArg(a, chip) {
+    T.els.set(a.id, { text: a.text, chip, side: a.side });
+    a.objections.forEach(o => keepArg(o, chip));
+  }
+
   function takeMap(r) {
     T.map = r.map; T.v = r.v; T.closed = r.closed;
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id });
-      for (const s of ["for", "against"]) for (const a of p[s]) T.els.set(a.id, { text: a.text, chip: p.id, side: s });
+      for (const s of ["for", "against"]) for (const a of p[s]) keepArg(a, p.id);
     }
     for (const q of r.map.questions) {
       T.els.set(q.id, { text: q.text, chip: "q" });
-      for (const a of q.about) T.els.set(a.id, { text: a.text, chip: "q", side: "about" });
+      for (const a of q.about) keepArg(a, "q");
     }
     $("talkComposer").hidden = r.closed; $("talkClosed").hidden = !r.closed;
     $("talkPeople").textContent = r.map.people ? people(r.map.people) : "";
@@ -173,7 +178,7 @@ const Talk = (() => {
     const box = el("div", { class: "tmsg" + (m.mine ? " me" : "") + (hidden ? " gone" : ""), "data-id": m.id },
       el("div", { class: "bub" },
         m.mine ? null : el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.nick),
-        m.reply ? el("button", { class: "quote", type: "button", onclick: () => goTo(m.reply.id) },
+        m.reply ? el("button", { class: "quote" + (m.reply.part ? " part" : ""), type: "button", onclick: () => goTo(m.reply.id, m.reply.part && m.reply.text) },
           el("b", null, m.reply.nick), el("span", null, m.reply.text)) : null,
         m.via_ai || m.first ? el("span", { class: "via" }, [m.first && "первый ответ, ещё без чужих мнений", m.via_ai && "собран с ИИ"].filter(Boolean).join(" · ")) : null,
         el("div", { class: "txt" }, hidden ? "Сообщение скрыто организатором." : m.text)),
@@ -274,21 +279,60 @@ const Talk = (() => {
     else foot(id);
   }
 
-  async function goTo(id) {
+  async function goTo(id, part) {
     show("talk");
     try { while (!T.msgs.has(id) && await older()); } catch (e) { toast(e.message); }
     const n = node(id);
     if (!n) { toast("Сообщение не найдено."); return; }
     n.scrollIntoView({ block: "center", behavior: calm() ? "auto" : "smooth" });
     n.classList.add("hot"); setTimeout(() => n.classList.remove("hot"), 1800);
+    const t = n.querySelector(".txt"), text = T.msgs.get(id).text, at = part ? text.indexOf(part) : -1;
+    if (at >= 0 && t.textContent === text) {
+      t.replaceChildren(text.slice(0, at), el("mark", null, part), text.slice(at + part.length));
+      setTimeout(() => { if (t.textContent === text) t.textContent = text; }, 5000);
+    }
+  }
+
+  // --- ответ на часть сообщения -------------------------------------------------------
+
+  /** Что выделено: кусок одного сообщения, до 300 знаков. */
+  function selected() {
+    const s = getSelection();
+    if (!s || !s.rangeCount || s.isCollapsed || T.closed || S.screen !== "talk") return null;
+    const own = x => x && (x.nodeType === 1 ? x : x.parentElement).closest(".txt");
+    const r = s.getRangeAt(0), a = own(r.startContainer);
+    if (!a || !list().contains(a)) return null;
+    // двойное касание иногда захватывает начало следующего блока: берём только то, что внутри сообщения
+    const cut = r.cloneRange();
+    if (own(r.endContainer) !== a) cut.setEndAfter(a.lastChild);
+    const text = cut.toString().trim(), m = T.msgs.get(+a.closest(".tmsg").dataset.id);
+    return text.length > 1 && m && (T.states[m.id] || {}).s !== "hidden" ? { m, text } : null;
+  }
+
+  function watchSelection() {
+    clearTimeout(watchSelection.t);
+    const x = selected();
+    if (x) { T.part = x; $("talkPartText").textContent = x.text; $("talkPart").hidden = false; }
+    // касание кнопки само снимает выделение: спрятать её чуть позже, чтобы нажатие успело сработать
+    else watchSelection.t = setTimeout(() => { $("talkPart").hidden = true; T.part = null; }, 350);
+  }
+
+  function replyPart() {
+    const x = T.part;
+    if (!x) return;
+    if (x.text.length > 300) { toast("Выделите покороче: до 300 знаков."); return; }
+    clearTimeout(watchSelection.t);
+    $("talkPart").hidden = true; T.part = null;
+    getSelection().removeAllRanges();
+    setReply(x.m, x.text);
   }
 
   // --- отправка ---------------------------------------------------------------------
 
-  function setReply(m) {
-    T.reply = m ? m.id : null;
+  function setReply(m, part) {
+    T.reply = m ? m.id : null; T.quote = m && part ? part : null;
     $("talkReply").hidden = !m;
-    if (m) { $("talkReplyNick").textContent = m.mine ? "вы" : m.nick; $("talkReplyText").textContent = m.text; $("talkInput").focus(); }
+    if (m) { $("talkReplyNick").textContent = m.mine ? "вы" : m.nick; $("talkReplyText").textContent = part ? `«${part}»` : m.text; $("talkInput").focus(); }
   }
 
   async function send(force) {
@@ -297,7 +341,7 @@ const Talk = (() => {
     T.sending = true; $("talkSend").disabled = true; $("talkHold").hidden = true;
     $("talkSend").classList.add("wait");
     try {
-      const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, force: !!force } });
+      const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, quote: T.quote || null, force: !!force } });
       if (r.held) { hold(r.held, "talkHold", "talkInput", send); return; }
       input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
     } catch (e) { toast(e.message, 5000); }
@@ -358,10 +402,13 @@ const Talk = (() => {
       label ? `${label}: ${x.msgs.length}` : `${x.msgs.length} ${plural(x.msgs.length, "сообщение", "сообщения", "сообщений")} в чате`) : null;
     const name = id => (T.els.get(id) || { text: "другая позиция" }).text;
     const move = (xs, word) => xs.map(x => el("span", null, `${word} «${name(x.id)}»: `, el("b", null, x.n)));
+    const WHAT = { false: "Основание оспаривают", offpoint: "Связь с выводом оспаривают", doubt: "Возражают" };
+    const objs = a => a.objections.map(o => el("div", { class: "about obj", "data-el": o.id },
+      el("span", { class: "what" }, WHAT[o.side] || WHAT.doubt), el("p", null, o.text), src(o), objs(o)));
     const moves = p => p.came.length || p.left.length ? el("div", { class: "moves" }, move(p.came, "Пришли из"), move(p.left, "Ушли в"),
       p.reasons.length ? el("details", null, el("summary", null, "Почему передумали"), p.reasons.map(r => el("p", null, r.text))) : null) : null;
     const args = (p, side, title) => p[side].length ? el("div", { class: "side " + side }, el("h3", null, title),
-      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), a.convinced ? el("span", { class: "conv" }, `переубедил: ${a.convinced}`) : null, src(a))))) : null;
+      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), a.convinced ? el("span", { class: "conv" }, `переубедил: ${a.convinced}`) : null, src(a), objs(a))))) : null;
     const top = Math.max(1, m.people);
     const ps = [...m.positions].sort((a, b) => b.people - a.people || a.id - b.id);
     body.replaceChildren(el("p", { class: "question" }, S.info.question),
@@ -374,7 +421,7 @@ const Talk = (() => {
         src(p, "Сообщения, где названа эта позиция"))));
     if (m.questions.length) body.append(el("article", { class: "pcard", "data-el": "q" }, el("div", { class: "t" }, "Открытые вопросы"),
       m.questions.map(q => el("div", { class: "arg", "data-el": q.id }, el("b", null, "?"), el("div", null, el("p", null, q.text), src(q),
-        q.about.map(a => el("div", { class: "about", "data-el": a.id }, el("p", null, a.text), src(a))))))));
+        q.about.map(a => el("div", { class: "about", "data-el": a.id }, el("p", null, a.text), src(a), objs(a))))))));
     if (!ps.length && !m.questions.length) body.append(el("p", { class: "empty" }, "Карта пока пустая. Она растёт сама, когда люди пишут в чат."));
     else body.append(el("p", { class: "hint" }, "ИИ раскладывает сообщения и может ошибиться. Если вас поняли не так, нажмите «Поняли не так» под своим сообщением."));
   }
@@ -441,6 +488,9 @@ const Talk = (() => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); }
     });
     $("talkReplyX").onclick = () => setReply(null);
+    document.addEventListener("selectionchange", watchSelection);
+    $("talkPart").addEventListener("pointerdown", e => { e.preventDefault(); clearTimeout(watchSelection.t); });
+    $("talkPart").onclick = replyPart;
     $("talkOlder").onclick = () => older().catch(e => toast(e.message));
     $("talkDown").onclick = toEnd;
     $("talkAll").onclick = () => openMap();

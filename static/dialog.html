@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=6">
+<link rel="stylesheet" href="/static/dialog.css?v=7">
 </head>
 <body>
 <header id="top">
@@ -89,6 +89,7 @@
   <div id="talkOff" hidden>Нет связи. Переподключаюсь…</div>
   <div class="composer" id="talkComposer">
     <div class="holdbox" id="talkHold" role="alert" hidden></div>
+    <button type="button" id="talkPart" hidden><b>Ответить на это</b><span id="talkPartText"></span></button>
     <div id="talkReply" hidden><div><b id="talkReplyNick"></b><span id="talkReplyText"></span></div><button type="button" id="talkReplyX" aria-label="Не отвечать">×</button></div>
     <div class="inputrow">
       <textarea id="talkInput" rows="1" maxlength="1500" placeholder="Что вы думаете?"></textarea>
@@ -192,7 +193,7 @@
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=6"></script>
-<script src="/static/dialog.js?v=6"></script>
+<script src="/static/chat.js?v=7"></script>
+<script src="/static/dialog.js?v=7"></script>
 </body>
 </html>

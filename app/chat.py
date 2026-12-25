@@ -19,6 +19,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -34,6 +35,7 @@ CREATE TABLE IF NOT EXISTS d_chat (
     dialog_id  INTEGER NOT NULL,
     pid        TEXT NOT NULL,
     parent_id  INTEGER,
+    quote      TEXT NOT NULL DEFAULT '',          -- на какой кусок сообщения ответ, дословно
     text       TEXT NOT NULL,
     via_ai     INTEGER NOT NULL DEFAULT 0,        -- позиция, сформулированная с фасилитатором
     state      TEXT NOT NULL DEFAULT 'pending',   -- pending | linked | ignored | detached | hidden
@@ -46,8 +48,9 @@ CREATE TABLE IF NOT EXISTS d_chat_els (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     dialog_id  INTEGER NOT NULL,
     type       TEXT NOT NULL,                     -- position | argument | question
-    parent_id  INTEGER,                           -- довод: к какому ответу или вопросу
-    side       TEXT,                              -- довод: for | against, у вопроса — about
+    parent_id  INTEGER,                           -- довод: к какому ответу, вопросу или другому доводу
+    side       TEXT,                              -- довод: for | against, у вопроса — about,
+                                                  -- к доводу: false | offpoint | doubt
     text       TEXT NOT NULL,
     active     INTEGER NOT NULL DEFAULT 1
 );
@@ -63,6 +66,8 @@ PAGE = 80
 BATCH = 15
 MAX_POSITIONS = 12
 MAX_LEN = 1500
+MAX_QUOTE = 300
+TO_ARGUMENT = ("false", "offpoint", "doubt")     # основание неверно | к выводу не относится | другое возражение
 
 _ver: dict[int, int] = {}
 _wake: dict[int, asyncio.Event] = {}
@@ -73,8 +78,10 @@ _recent: dict[str, list[float]] = {}     # частота сообщений у�
 async def init():
     c = ddb._c()
     await c.executescript(SCHEMA)
-    if not any(r["name"] == "keep" for r in await ddb._all("PRAGMA table_info(d_chat)")):
-        await c.execute("ALTER TABLE d_chat ADD COLUMN keep INTEGER NOT NULL DEFAULT 0")
+    have = {r["name"] for r in await ddb._all("PRAGMA table_info(d_chat)")}
+    for col, kind in (("keep", "INTEGER NOT NULL DEFAULT 0"), ("quote", "TEXT NOT NULL DEFAULT ''")):
+        if col not in have:
+            await c.execute(f"ALTER TABLE d_chat ADD COLUMN {col} {kind}")
     await c.commit()
     await stance.init()
 
@@ -129,10 +136,11 @@ async def build_map(did: int) -> dict:
 
     def out(e):
         return {"id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], []),
-                "convinced": st["convinced"].get(e["id"], 0)}
+                "convinced": st["convinced"].get(e["id"], 0), "side": e["side"],
+                "objections": [out(a) for a in under(e)] if e["type"] == "argument" else []}
 
     def under(p):
-        return [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and msgs.get(a["id"])]
+        return [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and (msgs.get(a["id"]) or under(a))]
 
     positions = []
     for p in (e for e in els if e["type"] == "position"):
@@ -174,7 +182,7 @@ async def _state(did: int, pid: str, first: int) -> dict:
 
 
 FIRST = "(m.id = (SELECT MIN(f.id) FROM d_chat f WHERE f.dialog_id=m.dialog_id AND f.pid=m.pid))"
-SELECT = (f"SELECT m.id, m.pid, m.text, m.state, m.via_ai, {FIRST} AS first, p.nick, r.id AS rid, r.text AS rtext, r.state AS rstate, "
+SELECT = (f"SELECT m.id, m.pid, m.text, m.state, m.via_ai, {FIRST} AS first, p.nick, m.quote, r.id AS rid, r.text AS rtext, r.state AS rstate, "
           "rp.nick AS rnick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
           "LEFT JOIN d_chat r ON r.id=m.parent_id "
           "LEFT JOIN d_participants rp ON rp.dialog_id=r.dialog_id AND rp.pid=r.pid WHERE m.dialog_id=? ")
@@ -184,8 +192,16 @@ HIDDEN = "Сообщение скрыто организатором."
 def _msg(r: dict, pid: str) -> dict:
     return {"id": r["id"], "nick": r["nick"], "mine": r["pid"] == pid, "via_ai": bool(r["via_ai"]), "first": bool(r["first"]),
             "text": HIDDEN if r["state"] == "hidden" else r["text"],
-            "reply": {"id": r["rid"], "nick": r["rnick"],
-                      "text": HIDDEN if r["rstate"] == "hidden" else r["rtext"][:140]} if r["rid"] else None}
+            "reply": {"id": r["rid"], "nick": r["rnick"], "part": bool(r["quote"]) and r["rstate"] != "hidden",
+                      "text": HIDDEN if r["rstate"] == "hidden" else r["quote"] or r["rtext"][:140]} if r["rid"] else None}
+
+
+def find_quote(text: str, quote: str) -> str | None:
+    """Кусок ровно так, как он стоит в сообщении. Телефон при выделении меняет пробелы и переносы,
+    поэтому они не в счёт, всё остальное должно совпасть дословно."""
+    words = quote.split()
+    m = re.search(r"\s+".join(map(re.escape, words)), text) if words else None
+    return m.group(0) if m else None
 
 
 # --- запросы ------------------------------------------------------------------------
@@ -250,9 +266,9 @@ async def _limit(did: int, pid: str):
     _recent[pid] = xs + [now]
 
 
-async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False) -> int:
-    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, text, via_ai, hour) VALUES (?,?,?,?,?,?)",
-                         (did, pid, parent, text, int(via_ai), int(time.time()) // 3600))
+async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False, quote: str = "") -> int:
+    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, hour) VALUES (?,?,?,?,?,?,?)",
+                         (did, pid, parent, quote, text, int(via_ai), int(time.time()) // 3600))
     bump(did)
     kick(did)
     return mid
@@ -283,14 +299,20 @@ async def send(dialog_id: int, request: Request, x_pass: str | None = Header(Non
             raise HTTPException(403, "Сначала ответьте на вопрос сами.")
         if len(text) < config.CHAT_FIRST_MIN:
             raise HTTPException(400, "Добавьте пару слов: почему вы так думаете?")
-    if parent is not None and not (isinstance(parent, int) and await ddb._one(
-            "SELECT 1 FROM d_chat WHERE id=? AND dialog_id=?", (parent, dialog_id))):
+    to = await ddb._one("SELECT text, state FROM d_chat WHERE id=? AND dialog_id=?",
+                        (parent, dialog_id)) if isinstance(parent, int) else None
+    if parent is not None and not to:
         raise HTTPException(400, "Сообщение, на которое вы отвечаете, не найдено.")
+    quote = dialog._text(b, "quote", MAX_QUOTE, required=False)
+    if quote:       # чужие слова приводим только дословно
+        quote = find_quote(to["text"], quote) if to and to["state"] != "hidden" else None
+        if not quote:
+            raise HTTPException(400, "Этих слов нет в исходном сообщении. Выделите кусок ещё раз.")
     await _limit(dialog_id, p["pid"])
     held = await check(text)
     if held and (held["kind"] == "privacy" or b.get("force") is not True):     # личные данные не проходят и с force
         return {"held": held}
-    return {"id": await post(dialog_id, p["pid"], text, parent)}
+    return {"id": await post(dialog_id, p["pid"], text, parent, quote=quote)}
 
 
 @router.post("/api/d/{dialog_id}/chat/detach")
@@ -376,7 +398,7 @@ async def hide(did: int, mid: int) -> bool:
 
 
 async def export(did: int) -> dict:
-    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.text, m.via_ai, " + FIRST + " AS first, m.state FROM d_chat m "
+    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.quote, m.text, m.via_ai, " + FIRST + " AS first, m.state FROM d_chat m "
                                        "JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
                                        "WHERE m.dialog_id=? ORDER BY m.id", (did,)),
             "shifts": await ddb._all("SELECT p.nick, s.msg_id, s.from_el, s.to_el, s.status, s.reason, s.public, s.convinced "
@@ -431,7 +453,8 @@ async def map_pass(did: int) -> bool:
         if m["parent_id"]:
             r = await ddb._one("SELECT id, pid, text FROM d_chat WHERE id=?", (m["parent_id"],))
             on = await ddb._all("SELECT el_id FROM d_chat_links WHERE msg_id=?", (m["parent_id"],))
-            reply = {"id": r["id"], "who": who(r["pid"]), "text": r["text"][:400], "elements": [x["el_id"] for x in on]}
+            reply = {"id": r["id"], "who": who(r["pid"]), "text": r["text"][:400], "elements": [x["el_id"] for x in on],
+                     **({"quote": m["quote"]} if m["quote"] else {})}
         st = await stance.of(did, m["pid"])
         items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, "text": m["text"],
                       "position_now": st["el_id"] if st else None, **({"position_unchanged": True} if m["keep"] else {})})
@@ -439,6 +462,7 @@ async def map_pass(did: int) -> bool:
         "question": d["question"],
         "map": [{"id": e["id"], "type": e["type"], "text": e["text"],
                  **({} if e["type"] != "argument" else {"question": e["parent_id"]} if e["side"] == "about" else
+                    {"argument": e["parent_id"], "side": e["side"]} if e["side"] in TO_ARGUMENT else
                     {"position": e["parent_id"], "side": e["side"]})}
                 for e in els.values()],
         "context": [{"who": who(m["pid"]), "text": m["text"][:300]} for m in reversed(before)],
@@ -484,7 +508,11 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
                     eid = await add("position", x.get("text"))
             elif kind == "argument":
                 p, q = el(x.get("position"), "position"), el(x.get("question"), "question")
-                if q and not p:
+                a = el(x.get("argument"), "argument")
+                if a and not p and not q:
+                    eid = await add("argument", x.get("text"), a["id"],
+                                    x["side"] if x.get("side") in TO_ARGUMENT else "doubt")
+                elif q and not p:
                     eid = await add("argument", x.get("text"), q["id"], "about")
                 elif p and x.get("side") in ("for", "against"):
                     eid = await add("argument", x.get("text"), p["id"], x["side"])
