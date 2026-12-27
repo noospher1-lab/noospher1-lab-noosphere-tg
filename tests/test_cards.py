@@ -183,4 +183,6 @@ def test_merge_keeps_the_clash_and_old_cards_go_away(chat):
     assert [(k["yours"], k["text"]) for k in cards(chat, 0)] == [("мои налоги", "некогда")]
     run("DELETE FROM d_chat_clash")                                     # как в базе до обновления
     chat.portal.call(srv.init)
+    from app import feed
+    feed.reset()                                                        # после перезапуска снимок собирается заново
     assert cards(chat, 0) == [] and not chat.portal.call(ddb._all, "SELECT 1 FROM d_chat_cards WHERE status='new'")

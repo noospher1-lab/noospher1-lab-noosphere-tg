@@ -177,6 +177,8 @@ async def set_dialog(dialog_id: int, **fields):
     if keys:
         await _run(f"UPDATE d_dialogs SET {', '.join(k + '=?' for k in keys)} WHERE id=?",
                    (*[fields[k] for k in keys], dialog_id))
+        from . import chat
+        chat.bump(dialog_id)             # кто сейчас в чате, увидит это сразу
 
 
 # --- приглашения и пропуска ---------------------------------------------------

@@ -59,27 +59,40 @@ async def init():
 class Board:
     """Карта глазами одного человека."""
 
-    @classmethod
-    async def load(cls, did: int, pid: str) -> "Board":
-        b = cls()
-        b.did, b.pid = did, pid
-        b.els = {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,))}
-        b.links = {}
+    @staticmethod
+    async def base(did: int) -> dict:
+        """Общее для всех. Для показа считается один раз на версию (feed.py), для решений — каждый раз заново."""
+        x = {"els": {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,))},
+             "links": {}, "signed": {}, "clash": {}}
         for l in await ddb._all("SELECT l.el_id, m.id, m.pid, m.text, p.nick FROM d_chat_links l JOIN d_chat m ON m.id=l.msg_id "
                                 "JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
                                 "WHERE m.dialog_id=? AND m.state='linked' ORDER BY m.id", (did,)):
-            b.links.setdefault(l["el_id"], []).append(l)
-        b.signed = {}
+            x["links"].setdefault(l["el_id"], []).append(l)
         for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
-            b.signed.setdefault(a["el_id"], set()).add(a["pid"])
-        b.clash = {}
-        for x in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? ORDER BY rowid", (did,)):
-            b.clash.setdefault(x["a"], []).append(x["b"])
-            b.clash.setdefault(x["b"], []).append(x["a"])
+            x["signed"].setdefault(a["el_id"], set()).add(a["pid"])
+        for c in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? ORDER BY rowid", (did,)):
+            x["clash"].setdefault(c["a"], []).append(c["b"])
+            x["clash"].setdefault(c["b"], []).append(c["a"])
+        return x
+
+    @classmethod
+    async def load(cls, did: int, pid: str) -> "Board":
         st = await stance.of(did, pid)
-        b.mine = st["el_id"] if st else None
-        b.lost = bool(b.mine) and b.els.get(b.mine, {}).get("side") == "none"      # пока не определился
+        return cls.of(did, pid, await cls.base(did), st["el_id"] if st else None)
+
+    @classmethod
+    def of(cls, did: int, pid: str, base: dict, mine: int | None) -> "Board":
+        b = cls()
+        b.did, b.pid, b.mine, b.msgs = did, pid, mine, base.get("msgs")
+        b.els, b.links, b.signed, b.clash = base["els"], base["links"], base["signed"], base["clash"]
+        b.lost = bool(mine) and b.els.get(mine, {}).get("side") == "none"      # пока не определился
         return b
+
+    async def message(self, mid: int) -> dict | None:
+        m = self.msgs.get(mid) if self.msgs is not None else await ddb._one(
+            "SELECT m.id, m.pid, m.text, m.state, p.nick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id "
+            "AND p.pid=m.pid WHERE m.id=?", (mid,))
+        return m if m and m["state"] in ("linked", "ignored") else None
 
     def people(self, eid: int) -> set:
         return {l["pid"] for l in self.links.get(eid, ())} | self.signed.get(eid, set())
@@ -226,8 +239,15 @@ async def bring(did: int, pid: str, mid: int, picks: list, question=None) -> Non
         await _add(did, pid, "question", el=question, at=mid)
 
 
-async def on_open(did: int, pid: str) -> None:
-    """Человек вернулся: пока его не было, с его доводом могли прямо поспорить."""
+async def on_open(did: int, pid: str) -> bool:
+    """Человек вернулся: пока его не было, с его доводом могли прямо поспорить. True — появилась карточка."""
+    count = lambda: ddb._one("SELECT COUNT(*) AS n FROM d_chat_cards WHERE dialog_id=? AND pid=?", (did, pid))
+    was = await count()
+    await _bring_back(did, pid)
+    return (await count())["n"] > was["n"]
+
+
+async def _bring_back(did: int, pid: str) -> None:
     if await ddb._one("SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND status='ask' LIMIT 1", (did, pid)):
         return
     b = await Board.load(did, pid)
@@ -265,11 +285,9 @@ async def answered(did: int, pid: str, parent: int) -> None:
                    "AND status IN ('new','later')", (did, pid, parent))
 
 
-async def read(did: int, pid: str) -> list[dict]:
-    rows = await ddb._all("SELECT * FROM d_chat_cards WHERE dialog_id=? AND pid=? AND status IN ('new','later') ORDER BY id", (did, pid))
-    if not rows:
-        return []
-    b = await Board.load(did, pid)
+async def read(did: int, pid: str, rows: list[dict], base: dict, mine: int | None) -> list[dict]:
+    """Карточки человека для показа. Всё, кроме личного, уже собрано."""
+    b = Board.of(did, pid, base, mine)
     return [v for v in [await _view(b, r) for r in rows] if v]
 
 
@@ -277,8 +295,7 @@ async def _view(b: Board, r: dict) -> dict | None:
     """Карточка для показа. None — она потеряла смысл: сообщение скрыли, мысль сняли, человек сменил сторону."""
     e = b.els.get(r["el_id"])
     if r["kind"] == "reply":
-        src = await ddb._one("SELECT m.id, m.pid, m.text, p.nick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id "
-                             "AND p.pid=m.pid WHERE m.id=? AND m.state IN ('linked','ignored')", (r["msg_id"],))
+        src = await b.message(r["msg_id"])
         if e and b.pid in b.people(e["id"]):
             e = None
     elif r["kind"] == "why":

@@ -23,9 +23,9 @@ import logging
 import re
 import time
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request, Response
 
-from . import alarm, cards, config, dialog, dialog_db as ddb, embed, facil, journal, stance
+from . import alarm, cards, config, dialog, dialog_db as ddb, embed, facil, feed, journal, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -88,6 +88,7 @@ _wake: dict[int, asyncio.Event] = {}
 _tasks: dict[int, asyncio.Task] = {}
 _locks: dict[int, asyncio.Lock] = {}     # раскладывает кто-то один
 _sending: dict[tuple, asyncio.Lock] = {}
+_inside: dict[int, set] = {}              # кто уже ответил сам и видит чат
 _stuck: set[int] = set()                 # где ИИ сейчас не разбирает: участники видят «разберём позже»
 _recent: dict[str, list[float]] = {}     # частота сообщений участника за минуту
 
@@ -195,33 +196,6 @@ async def build_map(did: int) -> dict:
             "moved": sum(n for (a, _), n in st["moves"].items() if by_id.get(a, {}).get("side") != "none")}       # определиться — не передумать
 
 
-async def _map_for(d: dict, pid: str) -> dict:
-    """Кто сколько раз передумал, видит только тот, у кого уже есть своя позиция: чужие переходы давят на выбор."""
-    m = await build_map(d["id"])
-    if d["status"] != "closed" and not await stance.of(d["id"], pid):
-        m["moved"] = 0
-        for p in m["positions"]:
-            p.update(came=[], left=[], reasons=[])
-            for a in p["for"] + p["against"]:
-                a["convinced"] = 0
-    return m
-
-
-async def _state(did: int, pid: str, first: int) -> dict:
-    rows = await ddb._all("SELECT id, state FROM d_chat WHERE dialog_id=? AND id>=?", (did, first))
-    els: dict[int, list] = {}
-    for l in await ddb._all("SELECT l.msg_id, l.el_id FROM d_chat_links l JOIN d_chat m ON m.id=l.msg_id "
-                            "WHERE m.dialog_id=? AND m.id>=? ORDER BY l.rowid", (did, first)):
-        els.setdefault(l["msg_id"], []).append(l["el_id"])
-    off: dict[int, list] = {}      # снятое видит только сам автор
-    for l in await ddb._all("SELECT o.msg_id, e.id, e.text FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id JOIN d_chat_els e ON e.id=o.el_id "
-                            "WHERE m.dialog_id=? AND m.pid=? AND m.id>=? AND m.state<>'hidden' AND e.active=1 ORDER BY o.rowid", (did, pid, first)):
-        off.setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
-    asks = await stance.asks(did, pid)
-    return {r["id"]: {**({"off": off[r["id"]]} if r["id"] in off else {}), "s": r["state"], "els": els.get(r["id"], []), **({"ask": asks[r["id"]]} if r["id"] in asks else {})}
-            for r in rows}
-
-
 FIRST = "(m.id = (SELECT MIN(f.id) FROM d_chat f WHERE f.dialog_id=m.dialog_id AND f.pid=m.pid))"
 SELECT = (f"SELECT m.id, m.pid, m.text, m.state, m.via_ai, m.key, {FIRST} AS first, p.nick, m.quote, r.id AS rid, r.text AS rtext, r.state AS rstate, "
           "rp.nick AS rnick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
@@ -265,39 +239,40 @@ async def has_posted(did: int, pid: str) -> bool:
 
 
 @router.get("/api/d/{dialog_id}/chat")
-async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, v: int = 0,
+async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, v: int = 0, d: int = 0, m: int = 0,
                x_pass: str | None = Header(None)):
-    """Без параметров — последние сообщения и карта. after+v — ждать нового. before — более ранние."""
-    d, p = await _enter(dialog_id, x_pass)
-    if d["status"] != "closed" and not await _answered(dialog_id, p["pid"]):
+    """Без параметров — последние сообщения и карта. after+v — ждать нового, с d=1 придут только изменения (feed.py).
+    before — более ранние."""
+    info, p = await _enter(dialog_id, x_pass)
+    pid = p["pid"]
+    if info["status"] != "closed" and not (pid in _inside.get(dialog_id, ()) or await _answered(dialog_id, pid)):
         n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=?", (dialog_id,))
         return {"gate": True, "answered": n["n"]}
+    _inside.setdefault(dialog_id, set()).add(pid)          # ответ не отзывается, второй раз базу не спрашиваем
     if before:
-        rows = await ddb._all(SELECT + "AND m.id<? ORDER BY m.id DESC LIMIT ?", (dialog_id, before, PAGE))
-        rows.reverse()
-        return {"msgs": [_msg(r, p["pid"]) for r in rows], "older": len(rows) == PAGE,
-                "states": await _state(dialog_id, p["pid"], rows[0]["id"] if rows else before)}
-    closed = d["status"] == "closed"
-    if not v and not closed:
-        await cards.on_open(dialog_id, p["pid"])
+        s = await feed.get(dialog_id)
+        rows = [r for r in s.rows if r["id"] < before][-PAGE:]
+        return {"msgs": [_msg(r, pid) for r in rows], "older": len(rows) == PAGE, "states": s.states_for(pid, [r["id"] for r in rows])}
     if v:
         await _changed(dialog_id, v, config.CHAT_WAIT)
-        d = await dialog._dialog(dialog_id)
-        ver = _version(dialog_id)
-        rows = await ddb._all(SELECT + "AND m.id>? ORDER BY m.id LIMIT 500", (dialog_id, after))
-        if ver == v and not rows:
-            return {"v": v, "same": True}          # «ИИ не отвечает» меняет версию, поэтому сюда не попадёт
+        s = await feed.get(dialog_id)
+        if s.ver == v and not s.after(after):
+            return {"v": v, "same": True}
+        if d:
+            return Response(await s.delta(pid, p["nick"], v, after, bool(m), dialog_id in _stuck, _msg), media_type="application/json")
+        rows = s.after(after)[:500]                         # страница, открытая до обновления бота
+        ids = [i for i in s.states if i >= first]
     else:
-        ver = _version(dialog_id)
-        rows = await ddb._all(SELECT + "ORDER BY m.id DESC LIMIT ?", (dialog_id, PAGE))
-        rows.reverse()
-        first = rows[0]["id"] if rows else 0
-        if d["status"] != "closed" and any(r["state"] == "pending" for r in rows):
+        if info["status"] != "closed" and await cards.on_open(dialog_id, pid):
+            bump(dialog_id)
+        s = await feed.get(dialog_id)
+        rows = s.rows[-PAGE:]
+        ids = [r["id"] for r in rows]
+        if info["status"] != "closed" and any(r["state"] == "pending" for r in rows):
             kick(dialog_id)      # остались неразобранные, например после перезапуска
-    return {"v": ver, "msgs": [_msg(r, p["pid"]) for r in rows], "older": not v and len(rows) == PAGE,
-            "states": await _state(dialog_id, p["pid"], first), "map": await _map_for(d, p["pid"]),
-            "cards": [] if d["status"] == "closed" else await cards.read(dialog_id, p["pid"]),
-            "stuck": dialog_id in _stuck, "nick": p["nick"], "closed": d["status"] == "closed"}
+    return {"v": s.ver, "msgs": [_msg(r, pid) for r in rows], "older": not v and len(rows) == PAGE,
+            "states": s.states_for(pid, ids), "map": s.map_for(pid), "full": s.open_moves(pid), "cards": await s.cards_for(pid),
+            "stuck": dialog_id in _stuck, "nick": p["nick"], "closed": s.d["status"] == "closed"}
 
 
 async def _limit(did: int, pid: str):
@@ -426,6 +401,8 @@ async def detach(dialog_id: int, request: Request, x_pass: str | None = Header(N
     m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=?", (mid, dialog_id)) if isinstance(mid, int) else None
     if not m or m["pid"] != p["pid"]:
         raise HTTPException(403, "Снять с карты можно только своё сообщение.")
+    if m["state"] == "hidden":           # иначе скрытое снова стало бы видно всем
+        raise HTTPException(409, "Сообщение скрыто организатором.")
     was = await ddb._all("SELECT e.id, e.type, e.side, e.text FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id "
                          "WHERE l.msg_id=? ORDER BY l.rowid", (mid,))
     was = [e for e in was if not isinstance(el, int) or e["id"] == el]
@@ -830,4 +807,4 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
 async def stop():
     for t in _tasks.values():
         t.cancel()
-    _locks.clear(); _stuck.clear(); _sending.clear(); _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()
+    feed.reset(); _inside.clear(); _locks.clear(); _stuck.clear(); _sending.clear(); _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()

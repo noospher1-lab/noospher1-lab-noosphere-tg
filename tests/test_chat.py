@@ -505,3 +505,10 @@ def test_taken_off_thought_can_be_put_back(chat):
     assert back(0, off[0]["id"]) == 200 and back(0, off[1]["id"]) == 200 and back(0, off[1]["id"]) == 404
     s = get(chat, 0)
     assert people(s) == dict(before, Да=1) and "off" not in s["states"][str(m)]
+
+
+def test_author_cannot_bring_hidden_message_back(chat):
+    m = say(chat, 0, "Живу на Садовой").json()["id"]; settled(chat)
+    private(chat, f"/hide 1 {m}")
+    assert chat.post("/api/d/1/chat/detach", json={"id": m}, headers=H(chat.p[0])).status_code == 409
+    assert "Садовой" not in str(get(chat))

@@ -94,11 +94,15 @@ const Talk = (() => {
     while (my === T.loop) {
       try {
         const all = ids(), r = T.v
-          ? await api(`/chat?after=${all.length ? all[all.length - 1] : 0}&first=${all[0] || 0}&v=${T.v}`)
+          ? await api(`/chat?after=${all.length ? all[all.length - 1] : 0}&v=${T.v}&d=1&m=${T.full ? 1 : 0}`)
           : await api("/chat");
         if (my !== T.loop) return;
         fail = 0; $("talkOff").hidden = true;
-        if (!r.same) T.v ? update(r) : reset(r);
+        if (!r.same) {
+          const x = r.delta ? merge(r) : r;
+          if (!x) { T.v = 0; continue; }        // чего-то не хватает: взять всё целиком
+          T.v ? update(x) : reset(x);
+        }
       } catch (e) {
         if (my !== T.loop) return;
         if (e.status === 401 || e.status === 409 || e.status === 404) { toast(e.message, 5000); return; }
@@ -108,13 +112,42 @@ const Talk = (() => {
     }
   }
 
+  /** Организатор скрыл сообщение: убрать его слова и отсюда, вместе с цитатами в чужих ответах. */
+  function forget(states) {
+    const HID = "Сообщение скрыто организатором.";
+    for (const m of T.msgs.values()) {
+      if ((states[m.id] || {}).s === "hidden") m.text = HID;
+      if (m.reply && (states[m.reply.id] || {}).s === "hidden" && m.reply.text !== HID) {
+        m.reply.text = HID; m.reply.part = false;
+        const n = node(m.id); if (n) n.replaceWith(view(m));
+      }
+    }
+    if (T.replyTo && (states[T.replyTo.id] || {}).s === "hidden") setReply(null);
+  }
+
+  /** Пришли только изменения: наложить их на то, что уже есть. Личное приходит целиком. */
+  function merge(r) {
+    const states = {}, known = new Map();
+    for (const [id, st] of Object.entries(T.states)) states[id] = { s: st.s, els: st.els };
+    Object.assign(states, r.states);
+    for (const [id, mine] of Object.entries(r.mine)) if (states[id]) states[id] = Object.assign({}, states[id], mine);
+    const map = { people: r.map.people, moved: r.map.moved };
+    for (const g of Object.keys(r.map.order)) for (const p of T.map[g]) known.set(p.id, p);
+    for (const [id, p] of Object.entries(r.map.set)) known.set(+id, p);
+    for (const [g, order] of Object.entries(r.map.order)) {
+      map[g] = order.map(id => known.get(id));
+      if (map[g].some(p => !p)) return null;
+    }
+    return Object.assign({}, r, { states, map });
+  }
+
   function keepArg(a, chip) {
     T.els.set(a.id, { text: a.text, chip, side: a.side });
     a.objections.concat(a.examples).forEach(o => keepArg(o, chip));
   }
 
   function takeMap(r) {
-    T.stuck = !!r.stuck; T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
+    T.stuck = !!r.stuck; T.full = !!r.full; T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id, lost: p.undecided });
@@ -148,6 +181,7 @@ const Talk = (() => {
     const stick = atEnd(), was = T.states, wasStuck = T.stuck;
     const fresh = r.msgs.filter(m => !T.msgs.has(m.id));
     T.states = r.states;
+    forget(r.states);
     const flying = [], hadCard = (inline() || {}).at;
     for (const [id, st] of Object.entries(r.states)) {
       const old = was[id];

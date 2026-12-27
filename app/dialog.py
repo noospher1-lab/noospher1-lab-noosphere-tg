@@ -40,6 +40,7 @@ log = logging.getLogger("noo.dialog")
 router = APIRouter()
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
+_known: dict[tuple, dict] = {}   # проверенные пропуска; только в памяти, на диск не пишутся
 _live: dict[str, str] = {}        # реплика ИИ, которая сейчас пишется
 _saying: dict[str, asyncio.Lock] = {}
 _bg: set = set()                  # долгие команды организатора
@@ -93,6 +94,9 @@ async def _nick_for(dialog_id: int, pid: str) -> str:
 
 async def _me(d: dict, x_pass: str | None) -> dict:
     """Участник по пропуску. Пропуск проверяется подписью ключа обсуждения."""
+    known = _known.get((d["id"], x_pass))
+    if known:                    # подпись уже проверена, ник не меняется
+        return dict(known)
     token, sig = _parse_pass(x_pass)
     if not blind.verify(_key_n(d), token, sig):
         raise HTTPException(401, "Пропуск не подходит к этому обсуждению.")
@@ -100,7 +104,10 @@ async def _me(d: dict, x_pass: str | None) -> dict:
     p = await ddb.participant(d["id"], pid)
     if not p:
         p = await ddb.add_participant(d["id"], pid, await _nick_for(d["id"], pid))
-    return p
+    if len(_known) >= 20_000:
+        _known.clear()
+    _known[(d["id"], x_pass)] = p
+    return dict(p)
 
 
 RULES_V = 2        # изменились правила — поднять число, и их покажут всем заново
@@ -672,6 +679,7 @@ ADMIN_HELP = """Команды организатора:
 /report N — отчёт о тесте: где отваливались, где ошибся ИИ, сбои, сообщения и деньги по людям
 /resort N [№] — разложить сообщения по карте заново: все или одно
 /speed N — сравнить быструю и вдумчивую раскладку на последних сообщениях; карту не меняет, стоит денег
+/interop N — выгрузка для других платформ в формате Metagov: чат и карта под никами, без личного
 /export N — все разговоры и ответы файлом (только на время теста)
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
@@ -714,7 +722,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "dhelp", "voicetest"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "interop", "dhelp", "voicetest"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -865,6 +873,14 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
                 await send(chat_id, "Раскладываю заново. Пришлю отчёт, когда закончу.")
                 t = asyncio.create_task(_resort(send, bot, chat_id, d, only))
                 _bg.add(t); t.add_done_callback(_bg.discard)
+        elif cmd == "interop":
+            from . import interop
+            if d["mode"] != "chat" or not hasattr(bot, "send_document"):
+                await send(chat_id, "Выгружать нечего.")
+            else:
+                data = json.dumps(await interop.build(d["id"]), ensure_ascii=False, indent=1).encode()
+                await bot.send_document(chat_id, f"noosphere-{d['id']}.jsonld", data, caption="Чат и карта в общем формате Metagov. "
+                                        "Личных разговоров с ИИ, скрытых сообщений и данных о расходах здесь нет.", mime="application/ld+json")
         elif cmd == "speed":
             if d["mode"] != "chat" or not facil.enabled():
                 await send(chat_id, "Сравнивать нечего.")

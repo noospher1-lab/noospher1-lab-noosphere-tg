@@ -14,6 +14,7 @@
 Ключ свой у каждого обсуждения: пропуск от одного не открывает другое.
 """
 
+import functools
 import hashlib
 import secrets
 
@@ -33,6 +34,7 @@ def new_key() -> tuple[str, int]:
     return pem, key.public_key().public_numbers().n
 
 
+@functools.lru_cache(maxsize=64)      # разбор ключа стоит дороже самой подписи
 def _numbers(pem: str) -> tuple[int, int]:
     key = serialization.load_pem_private_key(pem.encode(), password=None)
     nums = key.private_numbers()

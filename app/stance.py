@@ -152,14 +152,19 @@ async def recheck(did: int, pid: str, mid: int):
         await take(did, pid, ask["msg_id"])
 
 
+async def all_asks(did: int) -> dict[str, dict[int, dict]]:
+    """Что спросить у людей: {pid: {номер сообщения: вопрос}}. Каждому отдаётся только его."""
+    out: dict[str, dict[int, dict]] = {}
+    for r in await ddb._all("SELECT s.*, f.text AS ft, t.text AS tt FROM d_chat_shift s JOIN d_chat_els f ON f.id=s.from_el "
+                            "JOIN d_chat_els t ON t.id=s.to_el WHERE s.dialog_id=? "
+                            "AND (s.status='ask' OR (s.status='yes' AND s.done=0)) ORDER BY s.id", (did,)):
+        out.setdefault(r["pid"], {})[r["msg_id"]] = {"id": r["id"], "stage": "ask" if r["status"] == "ask" else "why", "from": r["ft"],
+                                                     "to": r["tt"], "from_id": r["from_el"], "to_id": r["to_el"]}
+    return out
+
+
 async def asks(did: int, pid: str) -> dict[int, dict]:
-    """Что спросить у этого человека, по номеру сообщения. Другим это не отдаётся."""
-    return {r["msg_id"]: {"id": r["id"], "stage": "ask" if r["status"] == "ask" else "why", "from": r["ft"], "to": r["tt"],
-                          "from_id": r["from_el"], "to_id": r["to_el"]}
-            for r in await ddb._all(
-                "SELECT s.*, f.text AS ft, t.text AS tt FROM d_chat_shift s JOIN d_chat_els f ON f.id=s.from_el "
-                "JOIN d_chat_els t ON t.id=s.to_el WHERE s.dialog_id=? AND s.pid=? "
-                "AND (s.status='ask' OR (s.status='yes' AND s.done=0)) ORDER BY s.id", (did, pid))}
+    return (await all_asks(did)).get(pid, {})
 
 
 async def summary(did: int) -> dict:
