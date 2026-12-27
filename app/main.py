@@ -85,8 +85,8 @@ async def setup_bot(bot):
         ])
         await bot.call("setMyCommands", scope={"type": "all_private_chats"}, commands=[
             {"command": "start", "description": "Начать обсуждение"},
-            {"command": "remind", "description": "Напоминать раз в день"},
-            {"command": "stop", "description": "Не напоминать"},
+            {"command": "remind", "description": "Присылать сводку раз в день"},
+            {"command": "stop", "description": "Не присылать сводку"},
             {"command": "group", "description": "Подключить карту к группе"},
             {"command": "privacy", "description": "Как писать безопаснее"},
         ])
@@ -97,8 +97,8 @@ async def setup_bot(bot):
                 {"command": "round", "description": "Закрыть раунд: /round N"},
                 {"command": "dhelp", "description": "Все команды обсуждений"},
                 {"command": "start", "description": "Начать обсуждение"},
-                {"command": "remind", "description": "Напоминать раз в день"},
-                {"command": "stop", "description": "Не напоминать"},
+                {"command": "remind", "description": "Присылать сводку раз в день"},
+                {"command": "stop", "description": "Не присылать сводку"},
                 {"command": "group", "description": "Подключить карту к группе"},
             ])
     except tg.TgError:

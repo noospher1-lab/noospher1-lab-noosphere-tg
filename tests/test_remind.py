@@ -1,4 +1,4 @@
-"""Напоминание раз в день: только тем, кто включил, один раз и без связи с ником."""
+"""Сводка раз в день: всем вошедшим, один раз, без чужих мнений и без связи с ником."""
 
 import time
 
@@ -22,30 +22,44 @@ def at(hour, days=0):
     return time.mktime((t.tm_year, t.tm_mon, t.tm_mday, hour, 5, 0, 0, 0, -1))
 
 
-def run(c, bot, now):
+def run(c, bot, now, ago=2):
     from app import dialog, dialog_db as ddb, remind
 
     async def go():
-        await ddb._run("UPDATE d_chat SET hour=?", (int(now) // 3600 - 2,))
+        await ddb._run("UPDATE d_chat SET hour=?", (int(now) // 3600 - ago,))
         return await remind.run_once(bot, dialog.open_button, now)
     return c.portal.call(go)
 
 
-def test_once_a_day_only_to_subscribers(chat):
+def test_everyone_inside_gets_one_digest_a_day(chat):
     from app import dialog_db as ddb
-    assert "/remind" in private(chat, "/start", uid=555)[0]["text"]
-    assert "ник" in private(chat, "/remind", uid=555)[0]["text"]
-    private(chat, "/remind", uid=666)
-    b = Bot(blocked={666})
-    assert run(chat, b, at(19)) == 0                       # нового нет — молчим
-    say(chat, 0, "Хочу сам"); say(chat, 1, "И я"); settled(chat)
-    assert run(chat, b, at(12)) == 0 and run(chat, b, at(23)) == 0
-    assert run(chat, b, at(19)) == 1 and run(chat, b, at(20)) == 0
-    assert b.out[0]["chat_id"] == 555 and "2 новых сообщения" in b.out[0]["text"]
+    hello = private(chat, "/start", uid=555)[0]["text"]
+    assert "сводка" in hello and "/stop" in hello
+    b = Bot(blocked={103})
+    assert run(chat, b, at(19)) == 0                                    # на карте пусто — молчим
+    chat.box["place"] = lambda p: {"messages": [{"id": m["id"], "places": [
+        {"new": "position", "ref": "p", "text": "Хочу сам"}, {"new": "argument", "position": "p", "side": "for", "text": "Мои налоги"},
+        {"new": "question", "text": "Кто считает?"}]} for m in p["new"]]}
+    say(chat, 0, "Хочу сам"); settled(chat)
+    assert run(chat, b, at(12)) == 0 and run(chat, b, at(23)) == 0      # не вовремя
+    assert run(chat, b, at(19)) == 2 and run(chat, b, at(20)) == 0      # второй раз за день нет
+    assert sorted(p["chat_id"] for p in b.out) == [101, 102]            # вошедшие; нажавший только «Старт» не получает
+    t = b.out[0]["text"]
+    assert "1 новая позиция, 1 новый довод, 1 новый вопрос. Без ответа: 1 вопрос." in t and t == b.out[1]["text"]
+    assert "Хочу сам" not in t and "налоги" not in t                    # чужих мнений в сводке нет
     assert b.out[0]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"].endswith("/dialog?d=1")
-    assert [r["chat_id"] for r in chat.portal.call(ddb._all, "SELECT chat_id FROM d_remind")] == [555]     # заблокировавший убран
-    assert run(chat, b, at(19, 1)) == 1
-    private(chat, "/stop", uid=555)
-    assert run(chat, b, at(19, 2)) == 0
-    private(chat, "/remind", uid=555); private(chat, "/finish 1")
+    assert [r["chat_id"] for r in chat.portal.call(ddb._all, "SELECT chat_id FROM d_remind ORDER BY 1")] == [101, 102]
+    assert run(chat, b, at(19, 1), ago=30) == 0                         # за сутки ничего нового
+    private(chat, "/stop", uid=101)
+    assert run(chat, b, at(19, 1)) == 1 and b.out[-1]["chat_id"] == 102
+    private(chat, "/remind", uid=101)
+    assert run(chat, b, at(19, 2)) == 2
+    private(chat, "/finish 1")
     assert run(chat, b, at(19, 3)) == 0
+
+
+def test_those_who_entered_before_update_are_added_on_start(chat):
+    from app import dialog_db as ddb
+    chat.portal.call(ddb._run, "DELETE FROM d_remind")
+    private(chat, "/start", uid=101); private(chat, "/start", uid=555)
+    assert [r["chat_id"] for r in chat.portal.call(ddb._all, "SELECT chat_id FROM d_remind")] == [101]

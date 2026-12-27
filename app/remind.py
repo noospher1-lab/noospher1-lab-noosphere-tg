@@ -1,8 +1,9 @@
-"""Напоминание раз в день: одно и то же сообщение всем, кто сам его включил.
+"""Сводка раз в день: одинаковая для всех, кто вошёл в обсуждение. Включена сразу, /stop выключает.
 
 Личных уведомлений нет намеренно. Чтобы написать «вам ответили», серверу пришлось бы знать,
-какой ник у какого аккаунта. Поэтому подписка живёт отдельно: только в переписке с ботом,
-никогда не из приложения, и хранит лишь то, что этот чат просил напоминать об обсуждении.
+какой ник у какого аккаунта. Аккаунт запоминается при выдаче пропуска, которого сервер не видит,
+без времени и без порядка записи (WITHOUT ROWID), чтобы очередь входа не выдала ник.
+В сводке только числа: её может прочесть и тот, кто ещё не ответил сам, чужие мнения ему рано видеть.
 """
 
 import asyncio
@@ -19,7 +20,8 @@ CREATE TABLE IF NOT EXISTS d_remind (
     dialog_id  INTEGER NOT NULL,
     chat_id    INTEGER NOT NULL,
     PRIMARY KEY (dialog_id, chat_id)
-);
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS d_remind_off (chat_id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS d_remind_log (
     dialog_id  INTEGER NOT NULL,
     day        TEXT NOT NULL,
@@ -33,27 +35,44 @@ async def init():
     await ddb._c().commit()
 
 
+async def add(did: int, chat_id: int):
+    await ddb._run("INSERT OR IGNORE INTO d_remind (dialog_id, chat_id) VALUES (?,?)", (did, chat_id))
+
+
 async def handle(text: str, chat_id: int, send) -> bool:
     if text == "/stop":
-        await ddb._run("DELETE FROM d_remind WHERE chat_id=?", (chat_id,))
-        await send(chat_id, "Напоминаний больше не будет. Включить снова: /remind")
+        await ddb._run("INSERT OR IGNORE INTO d_remind_off (chat_id) VALUES (?)", (chat_id,))
+        await send(chat_id, "Сводок больше не будет. Включить снова: /remind")
         return True
-    if text != "/remind":
-        return False
-    d = await ddb.latest_open()
-    if not d or d["mode"] != "chat":
-        await send(chat_id, "Сейчас нет открытого обсуждения.")
+    if text == "/remind":
+        await ddb._run("DELETE FROM d_remind_off WHERE chat_id=?", (chat_id,))
+        await send(chat_id, f"Включено. Сводка приходит раз в день, около {config.REMIND_HOUR}:00, тем, кто вошёл в обсуждение, "
+                            "и только если есть новое. Выключить: /stop")
         return True
-    await ddb._run("INSERT OR IGNORE INTO d_remind (dialog_id, chat_id) VALUES (?,?)", (d["id"], chat_id))
-    await send(chat_id, f"Включено. Напишу раз в день, около {config.REMIND_HOUR}:00, и только если в обсуждении есть новое. "
-                        "Сообщение у всех одинаковое: бот не знает, какой ник ваш. Выключить: /stop")
-    return True
+    return False
 
 
-def _plural(n: int) -> str:
-    if n % 10 == 1 and n % 100 != 11:
-        return "новое сообщение"
-    return "новых сообщения" if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else "новых сообщений"
+def _n(n: int, one: str, few: str, many: str) -> str:
+    w = one if n % 10 == 1 and n % 100 != 11 else few if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else many
+    return f"{n} {w}"
+
+
+async def digest(did: int, now: float) -> str | None:
+    """Что нового на карте за сутки. Одна болтовня без новых мыслей — не повод писать."""
+    fresh = await ddb._all("SELECT e.type, MIN(m.hour) AS h FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id "
+                           "JOIN d_chat m ON m.id=l.msg_id WHERE e.dialog_id=? AND e.active=1 GROUP BY e.id HAVING h>?",
+                           (did, int(now) // 3600 - 24))
+    c = {t: sum(r["type"] == t for r in fresh) for t in ("position", "argument", "question")}
+    if not any(c.values()):
+        return None
+    out = [_n(c["position"], "новая позиция", "новые позиции", "новых позиций") if c["position"] else "",
+           _n(c["argument"], "новый довод", "новых довода", "новых доводов") if c["argument"] else "",
+           _n(c["question"], "новый вопрос", "новых вопроса", "новых вопросов") if c["question"] else ""]
+    left = (await ddb._one("SELECT COUNT(*) AS n FROM d_chat_els q WHERE q.dialog_id=? AND q.type='question' AND q.active=1 "
+                           "AND EXISTS (SELECT 1 FROM d_chat_links l WHERE l.el_id=q.id) AND NOT EXISTS (SELECT 1 FROM d_chat_els a "
+                           "JOIN d_chat_links l ON l.el_id=a.id WHERE a.parent_id=q.id AND a.active=1)", (did,)))["n"]
+    return "За сутки: " + ", ".join(x for x in out if x) + "." + \
+        (f" Без ответа: {_n(left, 'вопрос', 'вопроса', 'вопросов')}." if left else "")
 
 
 async def run_once(bot, button, now: float | None = None) -> int:
@@ -66,23 +85,22 @@ async def run_once(bot, button, now: float | None = None) -> int:
     for d in await ddb._all("SELECT * FROM d_dialogs WHERE status='open' AND mode='chat'"):
         if await ddb._one("SELECT 1 FROM d_remind_log WHERE dialog_id=? AND day=?", (d["id"], day)):
             continue
-        n = (await ddb._one("SELECT COUNT(*) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden' AND hour>?",
-                            (d["id"], int(now) // 3600 - 24)))["n"]
-        if not n:
+        news = await digest(d["id"], now)
+        if not news:
             continue
         await ddb._run("INSERT INTO d_remind_log (dialog_id, day) VALUES (?,?)", (d["id"], day))   # до рассылки: лучше пропустить, чем повторить
-        for r in await ddb._all("SELECT chat_id FROM d_remind WHERE dialog_id=?", (d["id"],)):
+        for r in await ddb._all("SELECT chat_id FROM d_remind WHERE dialog_id=? AND chat_id NOT IN (SELECT chat_id FROM d_remind_off)", (d["id"],)):
             try:
                 await bot.call("sendMessage", chat_id=r["chat_id"], reply_markup=button(d["id"], "Открыть обсуждение"),
-                               text=f"«{d['title']}»: {n} {_plural(n)} за сутки. Загляните, возможно, кто-то ждёт вашего ответа.\n\nВыключить: /stop")
+                               text=f"«{d['title']}»\n{news}\n\nВозможно, кто-то ждёт и вашего ответа: это видно внутри.\n\nНе присылать: /stop")
                 sent += 1
             except TgError as e:
                 if e.code == 403:       # бота заблокировали
                     await ddb._run("DELETE FROM d_remind WHERE chat_id=?", (r["chat_id"],))
                 else:
-                    log.warning("напоминание не ушло: %s", e.description)
+                    log.warning("сводка не ушла: %s", e.description)
             except Exception as e:
-                log.warning("напоминание не ушло: %s", type(e).__name__)
+                log.warning("сводка не ушла: %s", type(e).__name__)
             await asyncio.sleep(0.05)
     return sent
 

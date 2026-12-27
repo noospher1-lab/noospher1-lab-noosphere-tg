@@ -215,6 +215,7 @@ async def issue_pass(dialog_id: int, request: Request, x_init_data: str | None =
         await ddb.unissue(dialog_id, uh)
         log.exception("подпись пропуска")
         raise HTTPException(500, "Не удалось выдать пропуск, попробуйте ещё раз.")
+    await remind.add(dialog_id, user["id"])
     return {"blind_sig": format(s, "x")}
 
 
@@ -600,6 +601,8 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
         if not d or (d["status"] == "draft" and uid not in config.ADMIN_IDS):
             await send(chat_id, "Это обсуждение не найдено или ещё не открыто.")
             return True
+        if await ddb._one("SELECT 1 FROM d_issued WHERE dialog_id=? AND user_hash=?", (d["id"], _user_hash(d["id"], uid))):
+            await remind.add(d["id"], uid)      # вошёл ещё до того, как появилась сводка
         await send(chat_id, f"<b>{_esc(d['title'])}</b>\n\n{_esc(d['question'])}\n\n"
                             "Обсуждение анонимное: вы получите пропуск, который сервер не может связать "
                             "с вашим аккаунтом Telegram. " +
@@ -609,7 +612,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
                              "Ответы видны другим только в опубликованной карте "
                              "раунда, под псевдонимом не подписываются.") +
                             ("\n\nВход по кодам приглашения: код дал тот, кто вас позвал." if d["access"] == "invite" else "") +
-                            ("\n\nНапоминать раз в день, если есть новое: /remind" if d["mode"] == "chat" and d["status"] == "open" else ""),
+                            ("\n\nПосле входа раз в день, если есть новое, сюда придёт короткая сводка. Не присылать: /stop" if d["mode"] == "chat" and d["status"] == "open" else ""),
                    markup=open_button(d["id"]), html=True)
         return True
     if await remind.handle(text, chat_id, send):
