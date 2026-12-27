@@ -302,17 +302,19 @@ const Talk = (() => {
           btn("link small", "Назад", () => { T.agreeing = null; redraw(c); })));
       return box;
     }
-    const title = { against: `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
+    const title = { against: c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: "Почему вы так думаете?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
     box.append(...[el("b", null, title),
-      c.kind !== "reply" && c.text !== c.msg.text ? el("p", { class: "fix" }, c.text) : null,
-      el("button", { class: "quote", type: "button", onclick: () => goTo(c.msg.id) }, el("b", null, c.msg.nick), el("span", null, c.msg.text)),
+      c.yours ? el("div", { class: "yours" }, el("b", null, "Вы"), el("span", null, c.yours)) : null,
+      c.kind === "why" ? el("p", null, `Ваша позиция: «${c.text}». Причину вы пока не назвали.`) : null,
+      c.kind === "why" ? null : el("button", { class: "quote", type: "button", onclick: () => goTo(c.msg.id) },
+        el("b", null, c.msg.nick), el("span", null, c.kind === "reply" ? c.msg.text : c.text)),
       c.answers.length ? el("details", null, el("summary", null, `На это уже ответили: ${c.answers.length}`), c.answers.map(a => el("p", null, a))) : null,
       el("div", { class: "acts two" },
-        btn("primary", "Ответить", () => { show("talk"); setReply(c.msg, null, c.id); }),
+        btn("primary", "Ответить", () => { show("talk"); setReply(T.msgs.get(c.msg.id) || c.msg, null, c.id); }),
         c.agree ? btn("secondary", "Согласен", () => { T.agreeing = c.id; if (c.moves.length) redraw(c); else cardAct({ id: c.id, act: "agree" }, box); }) : null,
         c.status === "new" ? btn("secondary", "Подумаю", async () => { if (await cardAct({ id: c.id, act: "later" }, box)) toast("Отложено. Лежит в «Ждут вашего ответа», срока нет."); }) : null,
         btn("secondary", "Пропустить", () => cardAct({ id: c.id, act: "skip" }, box))),
-      c.kind === "reply" ? null : el("p", { class: "only" }, "Эту карточку видите только вы. Ответ уйдёт в общий чат.")].filter(Boolean));
+      c.kind === "reply" ? null : el("p", { class: "only" }, c.kind === "why" ? "Вопрос видите только вы. Ответ уйдёт в общий чат." : "Эту карточку видите только вы. Ответ уйдёт в общий чат.")].filter(Boolean));
     return box;
   }
 

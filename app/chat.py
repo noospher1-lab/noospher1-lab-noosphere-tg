@@ -555,12 +555,14 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         return eid
 
     places: dict[int, list] = {}
-    bring: dict[int, object] = {}
+    picks: dict[int, list] = {}         # сообщение -> чужие доводы, которые спорят с доводом автора
+    asks: dict[int, object] = {}        # сообщение -> открытый вопрос, на который автор может ответить
     done = []
     for it in data.get("messages") if isinstance(data.get("messages"), list) else []:
         if isinstance(it, dict) and isinstance(it.get("id"), int) and isinstance(it.get("places"), list):
             places[it["id"]] = [x for x in it["places"] if isinstance(x, dict)][:4]
-            bring[it["id"]] = it.get("bring")
+            picks[it["id"]] = [x for x in it["clashes"] if isinstance(x, dict)][:3] if isinstance(it.get("clashes"), list) else []
+            asks[it["id"]] = it.get("question")
     for m in new:
         got = []
         for x in places.get(m["id"], []):
@@ -601,6 +603,14 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
             await stance.take(did, m["pid"], m["id"])
         if got:
             done.append(m)
+    for mid, xs in picks.items():
+        found = []
+        for x in xs:
+            a, b = el(x.get("mine"), "argument"), el(x.get("other"), "argument")
+            if a and b and a["id"] != b["id"]:
+                await cards.clash(did, a["id"], b["id"])
+                found.append(b["id"])
+        picks[mid] = found
     for x in data.get("merge") if isinstance(data.get("merge"), list) else []:
         a, b = (el(x.get("from")), el(x.get("into"))) if isinstance(x, dict) else (None, None)
         if not a or not b or a["id"] == b["id"] or a["type"] != b["type"] or \
@@ -613,7 +623,8 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         await ddb._run("UPDATE d_chat_els SET active=0 WHERE id=?", (a["id"],))
         await stance.merged(did, a["id"], b["id"])
         await cards.merged(did, a["id"], b["id"])
-        bring = {k: b["id"] if x == a["id"] else x for k, x in bring.items()}
+        picks = {k: [b["id"] if x == a["id"] else x for x in xs] for k, xs in picks.items()}
+        asks = {k: b["id"] if x == a["id"] else x for k, x in asks.items()}
         for e in els.values():
             if e["parent_id"] == a["id"]:
                 e["parent_id"] = b["id"]
@@ -621,7 +632,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
     for m in done:
         await cards.replied(did, m)
         if m["id"] not in await stance.asks(did, m["pid"]):      # сначала пусть ответит, не передумал ли
-            await cards.bring(did, m["pid"], m["id"], bring.get(m["id"]))
+            await cards.bring(did, m["pid"], m["id"], picks.get(m["id"], []), asks.get(m["id"]))
 
 
 async def stop():

@@ -1,9 +1,12 @@
 """«Ждут вашего ответа»: сводит людей с разных сторон и отходит.
 
-- Человек написал — ИИ в том же вызове, где раскладывает сообщение, называет довод другой
-  стороны, который спорит именно с этой мыслью, или открытый вопрос, на который автор может
-  ответить. Сервер проверяет выбор: довод чужой, против позиции человека, его сторона на него
-  ещё не ответила, раньше его не приносили.
+- Карточка приходит, только когда довод одного прямо бьёт в довод другого. Просто разные
+  позиции рядом — ещё не спор. Такие пары называет ИИ в том же вызове, где раскладывает
+  сообщение, а хранятся они на карте: тот, чей довод задели, увидит это, когда вернётся.
+  Сервер проверяет: свой довод человек действительно говорил, чужой против его позиции,
+  его сторона на него ещё не ответила, раньше его не приносили.
+- Человек назвал позицию без причины — спорить не с чем. Его один раз лично спрашивают «почему?».
+- Открытый вопрос приносят тому, кто, судя по его словам, может ответить.
 - Карточку видит только он. Ответ уходит в общий чат ответом живому автору довода, а тому
   приходит карточка «вам ответили». Сам ИИ не спорит.
 - Карточки ничего не блокируют и срока не имеют. «Подумаю» откладывает, «Пропустить» убирает насовсем.
@@ -17,7 +20,7 @@ CREATE TABLE IF NOT EXISTS d_chat_cards (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     dialog_id  INTEGER NOT NULL,
     pid        TEXT NOT NULL,                  -- кому
-    kind       TEXT NOT NULL,                  -- against | question | reply
+    kind       TEXT NOT NULL,                  -- against | question | why | reply
     el_id      INTEGER,                        -- довод или вопрос на карте
     msg_id     INTEGER,                        -- reply: чем именно ответили
     at_msg     INTEGER,                        -- своё сообщение, после которого пришла
@@ -25,6 +28,12 @@ CREATE TABLE IF NOT EXISTS d_chat_cards (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_el ON d_chat_cards (dialog_id, pid, el_id) WHERE kind<>'reply';
 CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_msg ON d_chat_cards (dialog_id, pid, msg_id) WHERE kind='reply';
+CREATE TABLE IF NOT EXISTS d_chat_clash (     -- два довода, которые прямо спорят друг с другом
+    dialog_id  INTEGER NOT NULL,
+    a          INTEGER NOT NULL,               -- меньший id
+    b          INTEGER NOT NULL,
+    PRIMARY KEY (dialog_id, a, b)
+);
 CREATE TABLE IF NOT EXISTS d_chat_agree (
     dialog_id  INTEGER NOT NULL,
     pid        TEXT NOT NULL,
@@ -37,6 +46,10 @@ OBJECTIONS = ("false", "offpoint", "doubt")
 
 async def init():
     await ddb._c().executescript(SCHEMA)
+    # карточки прежних версий, где просто стояли рядом две позиции: без ответа убираем, довод сможет прийти по делу
+    await ddb._c().execute("DELETE FROM d_chat_cards WHERE kind='against' AND at_msg IS NOT NULL AND status IN ('new','later') "
+                           "AND NOT EXISTS (SELECT 1 FROM d_chat_clash x WHERE x.dialog_id=d_chat_cards.dialog_id "
+                           "AND d_chat_cards.el_id IN (x.a, x.b))")
     await ddb._c().commit()
 
 
@@ -56,6 +69,10 @@ class Board:
         b.signed = {}
         for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
             b.signed.setdefault(a["el_id"], set()).add(a["pid"])
+        b.clash = {}
+        for x in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? ORDER BY rowid", (did,)):
+            b.clash.setdefault(x["a"], []).append(x["b"])
+            b.clash.setdefault(x["b"], []).append(x["a"])
         st = await stance.of(did, pid)
         b.mine = st["el_id"] if st else None
         return b
@@ -80,6 +97,22 @@ class Board:
     def opposes(self, e: dict) -> bool:
         lean = self.leaning(e) if e["type"] == "argument" and self.mine else None
         return bool(lean) and (lean[0] == self.mine) == (lean[1] < 0)
+
+    def reasons(self) -> list[int]:
+        """Доводы самого человека за то, что он думает."""
+        return [i for i, e in self.els.items() if e["type"] == "argument" and self.pid in self.people(i)
+                and self.leaning(e) and not self.opposes(e)] if self.mine else []
+
+    def struck(self, eid: int) -> int | None:
+        """В какой довод человека бьёт этот чужой довод."""
+        e, own = self.els[eid], set(self.reasons())
+        if e["side"] in OBJECTIONS and e["parent_id"] in own:
+            return e["parent_id"]
+        return next((i for i in self.clash.get(eid, ()) if i in own), None)
+
+    def said(self, eid: int) -> int | None:
+        """Своё сообщение, где это сказано."""
+        return next((l["id"] for l in reversed(self.links.get(eid, ())) if l["pid"] == self.pid), None)
 
     def source(self, eid: int) -> dict | None:
         """Живое чужое сообщение, где это сказано: отвечать человек будет его автору."""
@@ -131,30 +164,47 @@ async def candidates(b: Board) -> list[int]:
     return sorted(out, key=lambda i: (-len(b.people(i)), i))
 
 
-async def bring(did: int, pid: str, mid: int, pick) -> None:
-    """После разложенного сообщения: не больше одной карточки, по выбору ИИ."""
+async def clashes(b: Board) -> list[int]:
+    """То же, но только доводы, которые прямо бьют в довод самого человека."""
+    return [i for i in await candidates(b) if b.struck(i)]
+
+
+async def _why(b: Board, at: int | None) -> bool:
+    """Позиция есть, а причины нет. Передумавшего о причине уже спросили в другом месте."""
+    if not b.mine or b.reasons() or not at or await ddb._one(
+            "SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND to_el=? AND status='yes' LIMIT 1", (b.did, b.pid, b.mine)):
+        return False
+    return await _add(b.did, b.pid, "why", el=b.mine, at=at)
+
+
+async def clash(did: int, a: int, b: int) -> None:
+    await ddb._run("INSERT OR IGNORE INTO d_chat_clash (dialog_id, a, b) VALUES (?,?,?)", (did, min(a, b), max(a, b)))
+
+
+async def bring(did: int, pid: str, mid: int, picks: list, question=None) -> None:
+    """После разложенного сообщения: не больше одной карточки. picks — чужие доводы, самый прямой спор первым."""
     b = await Board.load(did, pid)
-    was = await _seen(did, pid)
-    kind = b.fits(pick) if type(pick) is int and pick not in was else None
-    if not kind and not was:        # новичок: пусть встреча с другой стороной случится сразу
-        pick = next(iter(await candidates(b)), None)
-        kind = "against" if pick else None
-    if kind:
-        await _add(did, pid, kind, el=pick, at=mid)
+    here = {i for i, ls in b.links.items() if any(l["id"] == mid for l in ls)}
+    found = [i for i in await clashes(b) if i in picks or b.struck(i) in here]
+    found.sort(key=lambda i: picks.index(i) if i in picks else len(picks))
+    if found:
+        await _add(did, pid, "against", el=found[0], at=mid)
+    elif await _why(b, mid):
+        return
+    elif type(question) is int and question not in await _seen(did, pid) and b.fits(question) == "question":
+        await _add(did, pid, "question", el=question, at=mid)
 
 
 async def on_open(did: int, pid: str) -> None:
-    """Человек вернулся, а после его последнего сообщения ему ещё ничего не приносили:
-    довод против мог появиться, пока его не было."""
-    last = await ddb._one("SELECT MAX(id) AS id FROM d_chat WHERE dialog_id=? AND pid=? AND state='linked'", (did, pid))
-    if not last["id"] or await ddb._one("SELECT 1 FROM d_chat_cards WHERE dialog_id=? AND pid=? AND kind<>'reply' "
-                                        "AND (at_msg>=? OR status='new') LIMIT 1", (did, pid, last["id"])):
-        return
+    """Человек вернулся: пока его не было, с его доводом могли прямо поспорить."""
     if await ddb._one("SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND status='ask' LIMIT 1", (did, pid)):
         return
-    found = await candidates(await Board.load(did, pid))
+    b = await Board.load(did, pid)
+    found = await clashes(b)
     if found:
-        await _add(did, pid, "against", el=found[0], at=last["id"])
+        await _add(did, pid, "against", el=found[0], at=b.said(b.struck(found[0])))
+    elif b.mine:
+        await _why(b, b.said(b.mine))
 
 
 async def replied(did: int, m: dict) -> None:
@@ -196,16 +246,20 @@ async def _view(b: Board, r: dict) -> dict | None:
                              "AND p.pid=m.pid WHERE m.id=? AND m.state IN ('linked','ignored')", (r["msg_id"],))
         if e and b.pid in b.people(e["id"]):
             e = None
+    elif r["kind"] == "why":
+        src = next((l for l in reversed(b.links.get(r["el_id"], ())) if l["pid"] == b.pid), None)
+        if not e or b.mine != e["id"] or b.reasons():
+            return None
     else:
         src = b.source(r["el_id"]) if e else None
-        if e and e["type"] == "argument" and not b.opposes(e):
+        if e and e["type"] == "argument" and (not b.opposes(e) or r["at_msg"] and not b.struck(e["id"])):
             return None
     if not src:
         return None
     argue = bool(e) and e["type"] == "argument" and bool(b.leaning(e))
     return {"id": r["id"], "kind": r["kind"], "status": r["status"], "at": r["at_msg"], "el": e["id"] if e else None,
-            "text": e["text"] if e else "", "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]},
-            "answers": b.answers(e["id"])[:5] if e and r["kind"] != "reply" else [], "agree": argue,
+            "text": e["text"] if e else "", "yours": b.els[b.struck(e["id"])]["text"] if r["kind"] == "against" and b.struck(e["id"]) else "", "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]},
+            "answers": b.answers(e["id"])[:5] if e and r["kind"] in ("against", "question") else [], "agree": argue,
             "moves": [{"id": i, "text": b.els[i]["text"]} for i in b.moves(e)] if argue else []}
 
 
@@ -241,6 +295,11 @@ async def take(did: int, pid: str, el) -> bool:
 
 
 async def merged(did: int, a: int, b: int) -> None:
+    for x in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? AND ? IN (a, b)", (did, a)):
+        other = x["b"] if x["a"] == a else x["a"]
+        if other != b:
+            await clash(did, other, b)
+    await ddb._run("DELETE FROM d_chat_clash WHERE dialog_id=? AND ? IN (a, b)", (did, a))
     for t in ("d_chat_cards", "d_chat_agree"):
         await ddb._run(f"UPDATE OR IGNORE {t} SET el_id=? WHERE dialog_id=? AND el_id=?", (b, did, a))
         await ddb._run(f"DELETE FROM {t} WHERE dialog_id=? AND el_id=?", (did, a))

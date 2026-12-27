@@ -97,10 +97,11 @@ async def build(d: dict) -> str:
         ["Отправили оскорбление как есть", count("hold_force")], ["Нажали «Бот ошибся»", count("hold_wrong")]], {1}),
         '<p class="hint">Тексты остановленных сообщений не сохраняются.</p>')
 
-    brought = [c for c in cards if c["kind"] != "reply"]
+    brought = [c for c in cards if c["kind"] in ("against", "question")]
+    why = [c for c in cards if c["kind"] == "why"]
     got = [c for c in cards if c["kind"] == "reply"]
-    section("cards", "Карточки «Ждут вашего ответа»", _table(["Что сделал человек", "Довод или вопрос", "Ответ лично ему"], [
-        [CARD[k], sum(c["status"] == k for c in brought), sum(c["status"] == k for c in got)] for k in CARD], {1, 2}),
+    section("cards", "Карточки «Ждут вашего ответа»", _table(["Что сделал человек", "Спор или вопрос", "«Почему?»", "Ответ лично ему"], [
+        [CARD[k], sum(c["status"] == k for c in brought), sum(c["status"] == k for c in why), sum(c["status"] == k for c in got)] for k in CARD], {1, 2, 3}),
         "<details><summary>Что кому приносили</summary>",
         *[item(name(c["pid"]), (by_id.get(c["at_msg"]) or {"text": "(взял сам из списка)"})["text"], f"Принесли: «{c['text']}»", "Итог: " + CARD[c["status"]]) for c in brought],
         "</details>")

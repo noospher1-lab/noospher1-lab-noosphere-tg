@@ -240,7 +240,8 @@ mark { background: var(--warn); color: #15191d; border-radius: 3px; }
 #talkWaits { border: 0; border-radius: 10px; background: var(--btn); color: var(--btn-fg); padding: 9px 12px; margin-top: 8px; width: 100%; cursor: pointer; font-weight: 600; }
 .bring { border: 1px solid var(--btn); } .bring .fix { font-size: 16px; }
 .bring .quote { display: block; width: 100%; border: 0; border-left: 3px solid var(--btn); background: var(--bg); border-radius: 6px; padding: 6px 10px; text-align: left; cursor: pointer; }
-.bring .quote b, .bring .quote span { display: block; } .bring .quote span { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 9em; overflow: hidden; }
+.bring .quote b, .bring .quote span { display: block; } .bring .quote span { white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 6; overflow: hidden; }
+.bring .yours { border-right: 3px solid var(--sep); padding: 6px 10px; text-align: right; overflow-wrap: anywhere; } .bring .yours b, .bring .yours span { display: block; }
 .bring .acts.two { display: grid; grid-template-columns: 1fr 1fr; } .bring summary { color: var(--link); cursor: pointer; }
 .bring details p { padding: 4px 0 4px 10px; border-left: 2px solid var(--sep); margin-top: 5px; }
 #waitsBody, #waitsMore { display: flex; flex-direction: column; gap: 12px; }
