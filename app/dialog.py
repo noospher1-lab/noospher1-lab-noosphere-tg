@@ -40,6 +40,8 @@ log = logging.getLogger("noo.dialog")
 router = APIRouter()
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
+_live: dict[str, str] = {}        # реплика ИИ, которая сейчас пишется
+_saying: dict[str, asyncio.Lock] = {}
 _bg: set = set()                  # долгие команды организатора
 _closing: set[int] = set()        # обсуждения, у которых сейчас закрывается раунд
 _keys: dict[int, int] = {}        # модули ключей, чтобы не читать базу на каждый запрос
@@ -146,6 +148,11 @@ async def _body(request: Request) -> dict:
     if not isinstance(b, dict):
         raise HTTPException(400, "Плохой запрос.")
     return b
+
+
+def _key(b: dict) -> str:
+    k = b.get("key")
+    return k if isinstance(k, str) and 8 <= len(k) <= 40 else ""
 
 
 async def _ai(coro):
@@ -338,18 +345,60 @@ async def say(dialog_id: int, request: Request, x_pass: str | None = Header(None
     _writable(d)
     _need_ai()
     p = await _author(d, x_pass)
-    text = _text(await _body(request), "text", 4000)
-    pid, rnd = p["pid"], d["round"]
+    b = await _body(request)
+    async with _saying.setdefault(p["pid"], asyncio.Lock()):
+        return await _reply(d, p, b)
+
+
+async def _reply(d: dict, p: dict, b: dict) -> dict:
+    """again — ИИ не ответил на уже сохранённое. key — метка с телефона: то же сообщение второй раз не сохраняем."""
+    dialog_id, pid, rnd, key = d["id"], p["pid"], d["round"], _key(b)
+    past = await ddb.turns(dialog_id, pid, rnd)
+    at = next((i for i, t in enumerate(past) if key and t["key"] == key), None)
+    if b.get("again") is True and past and past[-1]["role"] == "user":
+        at = len(past) - 1
+    if at is not None:
+        said = next((t for t in past[at + 1:] if t["role"] == "facilitator"), None)
+        if said:
+            return {"reply": said["text"]}
+        return await _answer(d, pid)
+    text = _text(b, "text", 4000)
     if await ddb.count_user_turns(dialog_id, pid, rnd) >= config.DIALOG_TURNS_PER_ROUND:
         raise HTTPException(429, "На этот раунд разговор исчерпан. Сформулируйте позицию по сказанному.")
-    await ddb.add_turn(dialog_id, pid, rnd, "user", text)
+    await ddb.add_turn(dialog_id, pid, rnd, "user", text, key)
+    return await _answer(d, pid)
+
+
+@router.get("/api/d/{dialog_id}/say/live")
+async def say_live(dialog_id: int, n: int = 0, x_pass: str | None = Header(None)):
+    """Реплика ИИ по мере написания. Длинный опрос: поток через бесплатный туннель не проходит."""
+    p = await _me(await _dialog(dialog_id), x_pass)
+    for _ in range(100):
+        t = _live.get(p["pid"])
+        if t is None or len(t) > n or len(t) < n:
+            break
+        await asyncio.sleep(0.15)
+    t = _live.get(p["pid"])
+    return {"text": t or "", "on": t is not None}
+
+
+async def _answer(d: dict, pid: str) -> dict:
+    dialog_id, rnd = d["id"], d["round"]
     history = [{"role": t["role"], "text": t["text"]} for t in await ddb.turns(dialog_id, pid, rnd)]
     st = await ddb.current_statement(dialog_id, pid)
     if d["mode"] == "chat":
         from . import chat
         d = dict(d, before_chat=not await chat.has_posted(dialog_id, pid))
     journal.FOR.set((dialog_id, (pid,)))
-    out = await _ai(facil.facilitate(d, history, st["theses"] if st else None))
+    _live[pid] = ""
+    facil.LIVE.set(lambda text: _live.__setitem__(pid, text))
+    try:
+        out = await facil.facilitate(d, history, st["theses"] if st else None)
+    except Exception:
+        log.exception("ИИ не ответил в разговоре")
+        raise HTTPException(502, "ИИ пока не ответил.", headers={"X-Saved": "1"})      # само сообщение дошло
+    finally:
+        _live.pop(pid, None)
     await ddb.add_turn(dialog_id, pid, rnd, "facilitator", out["reply"])
     return out
 
@@ -400,7 +449,8 @@ async def confirm(dialog_id: int, request: Request, x_pass: str | None = Header(
     await ddb.confirm(dr["id"], dialog_id, p["pid"])
     if d["mode"] == "chat":      # одна карта на всех: позиция приходит на неё через чат
         from . import chat
-        await chat.post(dialog_id, p["pid"], "\n".join(dr["theses"]), via_ai=True)
+        mid = await chat.post(dialog_id, p["pid"], "\n".join(dr["theses"]), via_ai=True)
+        await journal.checked(dialog_id, p["pid"], mid)
     return {"ok": True}
 
 
@@ -621,6 +671,7 @@ ADMIN_HELP = """Команды организатора:
 /dialogs — список обсуждений
 /report N — отчёт о тесте: где отваливались, где ошибся ИИ, сбои, сообщения и деньги по людям
 /resort N [№] — разложить сообщения по карте заново: все или одно
+/speed N — сравнить быструю и вдумчивую раскладку на последних сообщениях; карту не меняет, стоит денег
 /export N — все разговоры и ответы файлом (только на время теста)
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
@@ -663,7 +714,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "resort", "dhelp", "voicetest"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "dhelp", "voicetest"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -687,6 +738,30 @@ async def _report(send, bot, chat_id, d, caption):
         await bot.send_document(chat_id, f"report-{d['id']}.html", page, caption=caption, mime="text/html")
     else:
         await send(chat_id, "Выгрузка файлом недоступна.")
+
+
+async def _speed(send, chat_id, d):
+    from . import chat, report
+    try:
+        res = await chat.compare(d["id"])
+    except Exception as e:
+        log.warning("сравнение не вышло", exc_info=True)
+        await send(chat_id, f"Не вышло: ИИ не ответил ({type(e).__name__}).")
+        return
+    if not res:
+        await send(chat_id, "На карте пока нет сообщений.")
+        return
+    word = lambda k: report.SIDES.get(k) or report.TYPES.get(k) or "довод"
+    name = {"medium": "Как сейчас", "low": "Быстрее"}
+    lines = [f"<b>{name[r['effort']]}</b>: {r['sec']:.0f} с, ${r['usd']:.3f}" for r in res]
+    a, b = res
+    diff = [i for i in sorted(set(a["got"]) | set(b["got"])) if sorted(k for k, _ in a["got"].get(i, [])) != sorted(k for k, _ in b["got"].get(i, []))]
+    n = len(set(a["got"]) | set(b["got"]))
+    lines.append(f"\nПо видам мыслей совпали {n - len(diff)} из {n} сообщений.")
+    for i in diff:
+        for r in res:
+            lines.append(f"\n№{i}, {name[r['effort']].lower()}: " + (_esc("; ".join(f"{word(k)}: {t}" for k, t in r["got"].get(i, []))) or "ничего"))
+    await send(chat_id, "\n".join(lines)[:4000])
 
 
 async def _resort(send, bot, chat_id, d, only):
@@ -789,6 +864,13 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
             else:
                 await send(chat_id, "Раскладываю заново. Пришлю отчёт, когда закончу.")
                 t = asyncio.create_task(_resort(send, bot, chat_id, d, only))
+                _bg.add(t); t.add_done_callback(_bg.discard)
+        elif cmd == "speed":
+            if d["mode"] != "chat" or not facil.enabled():
+                await send(chat_id, "Сравнивать нечего.")
+            else:
+                await send(chat_id, "Сравниваю. Это займёт минуту-две, карта не изменится.")
+                t = asyncio.create_task(_speed(send, chat_id, d))
                 _bg.add(t); t.add_done_callback(_bg.discard)
         elif cmd == "report":
             await _report(send, bot, chat_id, d, "Отчёт о тесте. Откройте файл в браузере. Только для команды.")

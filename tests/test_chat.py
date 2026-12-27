@@ -118,7 +118,7 @@ def test_privacy_cannot_be_forced_but_insult_can(chat):
 def test_no_check_no_send(chat):
     chat.box["hold"] = RuntimeError("модель легла")
     r = say(chat, 0, "Живу на Садовой, 5")
-    assert r.status_code == 503 and "не отправлено" in r.json()["detail"] and get(chat)["msgs"] == []
+    assert r.status_code == 503 and "Попробуйте позже" in r.json()["detail"] and get(chat)["msgs"] == []
 
 
 def test_hand_edited_position_is_checked_too(chat):
@@ -297,7 +297,7 @@ def test_prompt_choice(monkeypatch):
     from app import facil
     got = []
 
-    async def ask(system, messages, max_tokens, model=None, what=""):
+    async def ask(system, messages, max_tokens, model=None, what="", **kw):
         got.append(system)
         return {"reply": "ок", "ready": True}
     monkeypatch.setattr(facil, "_ask", ask)

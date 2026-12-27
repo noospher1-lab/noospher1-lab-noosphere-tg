@@ -59,21 +59,33 @@ const store = {
 
 // --- сеть ------------------------------------------------------------------------
 
-class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
+class ApiError extends Error { constructor(msg, status, saved) { super(msg); this.status = status; this.saved = !!saved; } }
 
-async function api(path, { method = "GET", body, headers = {}, raw } = {}) {
+/** Метка сообщения: по ней сервер узнаёт повтор и не публикует то же самое дважды. */
+const newKey = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+
+/** Неотправленное хранится на телефоне и само не уходит: отправляет только человек. */
+const Out = {
+  name: kind => `noo-out-${kind}-${S.id}-${(S.pass || "").slice(-16)}`,
+  load(kind) { try { const x = JSON.parse(store.get(this.name(kind)) || "[]"); return Array.isArray(x) ? x : []; } catch (e) { return []; } },
+  save(kind, xs) { if (xs.length) store.set(this.name(kind), JSON.stringify(xs)); else store.del(this.name(kind)); },
+};
+
+async function api(path, { method = "GET", body, headers = {}, raw, wait } = {}) {
   const h = Object.assign({}, headers);
   if (S.pass) h["X-Pass"] = S.pass;
   let payload;
   if (raw) payload = raw;
   else if (body !== undefined) { payload = JSON.stringify(body); h["Content-Type"] = "application/json"; }
   let r;
-  try { r = await fetch(`/api/d/${S.id}${path}`, { method, headers: h, body: payload }); }
+  const stop = wait ? new AbortController() : null, timer = wait && setTimeout(() => stop.abort(), wait);
+  try { r = await fetch(`/api/d/${S.id}${path}`, { method, headers: h, body: payload, signal: stop ? stop.signal : undefined }); }
   catch (e) { oops(path, "нет связи"); throw new ApiError("Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.", 0); }
+  finally { clearTimeout(timer); }
   let data = null;
   try { data = await r.json(); } catch (e) {}
   if (r.status >= 500) oops(path, `сервер ответил ${r.status}`);
-  if (!r.ok) throw new ApiError((data && data.detail) || `Ошибка сервера (${r.status})`, r.status);
+  if (!r.ok) throw new ApiError((data && data.detail) || (r.status >= 500 ? "Сервер сейчас недоступен. Попробуйте позже." : `Ошибка сервера (${r.status})`), r.status, r.headers.get("X-Saved"));
   return data;
 }
 
@@ -368,6 +380,8 @@ function renderHome() {
   $("talkBlock").hidden = !chat;
   $("posHead").textContent = chat ? "Разобраться наедине с ИИ" : "Ваша позиция";
   S.history = m.turns;
+  const known = new Set(m.turns.map(t => t.key)), left = Out.load("say").filter(t => !known.has(t.key));
+  S.history = S.history.concat(left); keepUnsaid();
   $("nick").textContent = m.nick;
   $("roundBadge").hidden = false;
   $("roundBadge").hidden = chat && m.status !== "closed";
@@ -459,10 +473,11 @@ async function answerProposal(c, accept, ev) {
 
 function renderMessages(turns) {
   const box = $("messages"); box.replaceChildren();
-  for (const t of turns) box.append(el("div", { class: "msg " + t.role }, t.text));
+  for (const t of turns) { box.append(el("div", { class: "msg " + t.role }, t.text)); if (t.role === "user") box.append(sayStatus(t, turns)); }
   // Кнопка появляется, когда фасилитатор всё уточнил. Пока его вопрос ждёт ответа, её нет.
   const said = turns.filter(t => t.role === "user").length, last = turns[turns.length - 1];
   const waiting = !last || last.role === "user";
+  if (waiting && last && !last.st && !S.saying) S.aiDown = true;        // вернулся, а ответа ИИ всё нет
   $("formulate").hidden = waiting ? !S.aiDown : !(S.ready || said >= 4 || (S.ready === undefined && said >= 2));
   $("formulate").textContent = S.gate ? "Готово, открыть чат" : "Сформулировать мою позицию";
   $("chatSkip").hidden = !(S.gate && said && (!waiting || S.aiDown));
@@ -483,21 +498,63 @@ async function sendChat() {
   const text = input.value.trim();
   if (!text) return;
   input.value = ""; input.dispatchEvent(new Event("input"));
-  S.history.push({ role: "user", text }); S.ready = false; S.aiDown = false;
+  const t = { role: "user", text, key: newKey() };
+  S.history.push(t);
+  await sayTurn(t, false);
+}
+
+/** Что с сообщением: отправляется, отправлено, не отправлено, ИИ молчит. */
+function sayStatus(t, turns) {
+  const again = (label, fn) => el("button", { type: "button", onclick: fn }, label);
+  if (t.st === "sending") return el("div", { class: "sendst" }, "Отправляется…");
+  if (t.st === "failed") return el("div", { class: "sendst bad" }, el("span", null, "Не отправлено"),
+    again("Отправить ещё раз", () => sayTurn(t, false)),
+    again("Убрать", () => { S.history.splice(S.history.indexOf(t), 1); keepUnsaid(); S.history.length ? renderMessages(S.history) : Talk.open(); }));
+  if (t === turns[turns.length - 1]) return el("div", { class: "sendst" }, el("span", null, "Отправлено. ИИ пока не ответил"), again("Спросить ещё раз", () => sayTurn(t, true)));
+  return el("div", { class: "sendst" }, "Отправлено");
+}
+
+function keepUnsaid() { Out.save("say", S.history.filter(t => t.st === "failed" || t.st === "sending").map(t => ({ role: "user", text: t.text, key: t.key, st: "failed" }))); }
+
+/** Показывать реплику ИИ, пока она пишется. */
+async function watchReply(box) {
+  let n = 0;
+  await new Promise(f => setTimeout(f, 500));
+  while (S.saying && box.isConnected) {
+    let r;
+    try { r = await api(`/say/live?n=${n}`); } catch (e) { return; }
+    if (!S.saying || !box.isConnected) return;
+    if (r.text) {
+      const c = $("chat"), low = c.scrollHeight - c.scrollTop - c.clientHeight < 80;
+      n = [...r.text].length; box.classList.remove("typing"); box.textContent = r.text;
+      if (low) c.scrollTop = c.scrollHeight;
+    }
+    await new Promise(f => setTimeout(f, r.on ? 200 : 600));
+  }
+}
+
+async function sayTurn(t, again) {
+  if (S.saying) return;
+  S.saying = true; S.ready = false; S.aiDown = false;
+  if (!again) { S.history.splice(S.history.indexOf(t), 1); S.history.push(t); t.st = "sending"; keepUnsaid(); }
   renderMessages(S.history);
+  if (again) $("messages").lastChild.remove();
   const typing = el("div", { class: "msg facilitator typing" }, "Фасилитатор пишет");
   $("messages").append(typing);
+  watchReply(typing);
   $("chat").scrollTop = $("chat").scrollHeight;
   $("chatSend").disabled = true;
   try {
-    const r = await api("/say", { method: "POST", body: { text } });
-    S.history.push({ role: "facilitator", text: r.reply }); S.ready = !!r.ready;
+    const r = await api("/say", { method: "POST", wait: 100000, body: again ? { again: true } : { text: t.text, key: t.key } });
+    delete t.st;
+    S.history.push({ role: "facilitator", text: r.reply }); S.ready = r.ready;
     renderMessages(S.history);
     $("formulate").classList.toggle("ready", !!r.ready);
   } catch (e) {
+    if (e.saved) delete t.st; else if (!again) t.st = "failed";
     S.aiDown = true; renderMessages(S.history);      // ИИ не ответил: дальше можно и без него
-    toast(e.message, 5000);
-  } finally { $("chatSend").disabled = false; }
+    toast(e.saved ? "Сообщение дошло, но ИИ пока не ответил" : e.message, 5000);
+  } finally { S.saying = false; keepUnsaid(); $("chatSend").disabled = false; }
 }
 
 // --- формулировка ------------------------------------------------------------------

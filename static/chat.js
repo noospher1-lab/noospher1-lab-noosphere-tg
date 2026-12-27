@@ -4,7 +4,7 @@
 "use strict";
 
 const Talk = (() => {
-  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false };
+  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false, out: [], stuck: false };
   const list = () => $("talkMsgs"), pane = () => $("talkScroll");
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
@@ -24,6 +24,7 @@ const Talk = (() => {
     S.gate = !!r.gate;
     if (r.gate) { gate(r.answered); return; }
     show("talk"); track("chat");
+    if (!T.sending) T.out = Out.load("chat").map(o => Object.assign(o, { st: "failed" }));
     $("talkInput").dispatchEvent(new Event("input"));     // высота поля считается, только когда оно видно
     $("talkQuestion").textContent = S.info.question;
     reset(r);
@@ -69,14 +70,15 @@ const Talk = (() => {
     const input = $("firstInput"), text = input.value.trim(), btn = $("firstSend");
     if (T.sending) return;
     if (!text) { input.focus(); return; }
-    T.sending = true; btn.disabled = true; $("firstHold").hidden = true;
+    T.sending = true; btn.disabled = true; $("firstHold").hidden = true; $("firstFail").hidden = true;
+    if (T.firstText !== text) { T.firstText = text; T.firstKey = newKey(); }
     btn.textContent = "Отправляю…";
     try {
-      const r = await api("/chat", { method: "POST", body: { text, force: !!force } });
+      const r = await api("/chat", { method: "POST", wait: 45000, body: { text, key: T.firstKey, force: !!force } });
       if (r.held) { hold(r.held, "firstHold", "firstInput", answer); return; }
       input.value = ""; T.own = false; haptic("success");
       await open();
-    } catch (e) { toast(e.message, 5000); }
+    } catch (e) { $("firstFail").textContent = `Не отправлено. ${e.message} Текст остался здесь.`; $("firstFail").hidden = false; }
     finally { T.sending = false; btn.disabled = false; btn.textContent = T.own ? "Отправить в чат" : "Ответить"; }
   }
 
@@ -107,7 +109,7 @@ const Talk = (() => {
   }
 
   function takeMap(r) {
-    T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
+    T.stuck = !!r.stuck; T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id });
@@ -132,13 +134,13 @@ const Talk = (() => {
   function reset(r) {
     T.msgs = new Map(r.msgs.map(m => [m.id, m])); T.states = r.states; T.older = r.older;
     takeMap(r);
-    list().replaceChildren(...r.msgs.map(view));
+    list().replaceChildren(...r.msgs.map(view)); drawOut();
     $("talkOlder").hidden = !T.older;
     empty(); toEnd();
   }
 
   function update(r) {
-    const stick = atEnd(), was = T.states;
+    const stick = atEnd(), was = T.states, wasStuck = T.stuck;
     const fresh = r.msgs.filter(m => !T.msgs.has(m.id));
     T.states = r.states;
     const flying = [], hadCard = (inline() || {}).at;
@@ -151,10 +153,11 @@ const Talk = (() => {
     for (const id of T.msgs.keys()) {
       const a = was[id], b = r.states[id];
       if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b) || offKey(a) !== offKey(b)) refresh(id);
-      else if (b.els.length) foot(id);      // формулировка на карте могла смениться
+      else if (b.els.length || b.s === "pending" && wasStuck !== T.stuck) foot(id);      // формулировка на карте могла смениться
     }
     if (hadCard && hadCard !== (inline() || {}).at && T.msgs.has(hadCard)) foot(hadCard);
     for (const m of fresh) { T.msgs.set(m.id, m); list().append(view(m)); }
+    drawOut();
     empty();
     if (stick || fresh.some(m => m.mine)) toEnd(); else if (fresh.length) $("talkDown").hidden = false;
     if (S.screen === "talk") fly(flying, before);
@@ -177,8 +180,46 @@ const Talk = (() => {
 
   const node = id => list().querySelector(`[data-id="${id}"]`);
   const atEnd = () => pane().scrollHeight - pane().scrollTop - pane().clientHeight < 80;
+  // --- отправка: видно, ушло сообщение или нет. Само повторно ничего не уходит ----------
+
+  function drawOut() {
+    const here = new Set([...T.msgs.values()].map(m => m.key).filter(Boolean));
+    T.out = T.out.filter(o => !here.has(o.key));       // дошло: теперь оно в чате
+    keepOut();
+    $("talkOut").replaceChildren(...T.out.map(o => el("div", { class: "tmsg me out" },
+      el("div", { class: "bub" }, o.to ? el("div", { class: "quote" }, el("b", null, o.to.nick), el("span", null, o.quote || o.to.text)) : null, el("div", { class: "txt" }, o.text)),
+      o.st === "sending" ? el("div", { class: "sendst" }, "Отправляется…") : o.st === "sent" ? el("div", { class: "sendst" }, "Отправлено") :
+        el("div", { class: "sendst bad" }, el("span", null, "Не отправлено" + (o.why ? ". " + o.why : "")),
+          el("button", { type: "button", onclick: () => push(o, false) }, "Отправить ещё раз"),
+          el("button", { type: "button", onclick: () => { T.out = T.out.filter(x => x !== o); drawOut(); } }, "Убрать")))));
+    empty();
+  }
+
+  function keepOut() { Out.save("chat", T.out.filter(o => o.st !== "sent").map(o => ({ key: o.key, text: o.text, to: o.to, quote: o.quote, card: o.card, why: o.why }))); }
+
+  async function push(o, force) {
+    if (T.sending) return;
+    T.sending = true; $("talkSend").disabled = true; $("talkHold").hidden = true;
+    o.st = "sending"; o.why = ""; drawOut(); toEnd();
+    try {
+      const r = await api("/chat", { method: "POST", wait: 45000, body: { text: o.text, key: o.key, parent_id: o.to ? o.to.id : null, quote: o.quote || null, card: o.card || null, force: !!force } });
+      if (r.held) {       // вернуть текст в поле, чтобы человек поправил
+        T.out = T.out.filter(x => x !== o); drawOut();
+        const input = $("talkInput"), typed = input.value.trim();
+        input.value = typed ? o.text + "\n" + typed : o.text; input.dispatchEvent(new Event("input"));
+        if (o.to) setReply(o.to, o.quote, o.card);
+        T.sending = false;
+        hold(r.held, "talkHold", "talkInput", send); return;
+      }
+      o.st = "sent";
+    } catch (e) { o.st = "failed"; o.why = e.status ? e.message : "Нет связи."; haptic("error"); }
+    finally { T.sending = false; $("talkSend").disabled = false; }
+    drawOut();
+    if (atEnd() || o.st === "failed") toEnd();
+  }
+
   function toEnd() { $("talkDown").hidden = true; requestAnimationFrame(() => { pane().scrollTop = pane().scrollHeight; }); }
-  function empty() { $("talkEmpty").hidden = T.msgs.size > 0; }
+  function empty() { $("talkEmpty").hidden = T.msgs.size + T.out.length > 0; }
 
   function view(m) {
     const hidden = (T.states[m.id] || {}).s === "hidden";
@@ -216,10 +257,11 @@ const Talk = (() => {
     if (st.ask && !T.closed) f.append(askPanel(st.ask));
     const c = inline();
     if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
-    if (st.s === "pending") f.append(el("span", { class: "reading" }, "ИИ читает"));
+    if (st.s === "pending") f.append(T.stuck ? el("span", { class: "only" }, m.mine ? "Ещё не разобрано: ИИ сейчас не отвечает. Разберём позже сами, писать заново не нужно." : "Ещё не разобрано") : el("span", { class: "reading" }, "ИИ читает"));
     const row = el("div", { class: "row" });
     if (!T.closed) row.append(el("button", { type: "button", onclick: () => setReply(m) }, "Ответить"));
     if (mayFix && on.length < 2) row.append(el("button", { type: "button", onclick: () => detach(m.id) }, "Поняли не так"));
+    if (m.mine) row.append(el("span", null, "Отправлено"));
     row.append(el("span", null, "№" + m.id));
     f.append(row);
   }
@@ -409,22 +451,19 @@ const Talk = (() => {
 
   function setReply(m, part, card) {
     T.card = m && card ? card : null;
-    T.reply = m ? m.id : null; T.quote = m && part ? part : null;
+    T.replyTo = m || null; T.reply = m ? m.id : null; T.quote = m && part ? part : null;
     $("talkReply").hidden = !m;
     if (m) { $("talkReplyNick").textContent = m.mine ? "вы" : m.nick; $("talkReplyText").textContent = part ? `«${part}»` : m.text; $("talkInput").focus(); }
   }
 
-  async function send(force) {
+  function send(force) {
     const input = $("talkInput"), text = input.value.trim();
     if (!text || T.sending) return;
-    T.sending = true; $("talkSend").disabled = true; $("talkHold").hidden = true;
-    $("talkSend").classList.add("wait");
-    try {
-      const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, quote: T.quote || null, card: T.card, force: !!force } });
-      if (r.held) { hold(r.held, "talkHold", "talkInput", send); return; }
-      input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
-    } catch (e) { toast(e.message, 5000); }
-    finally { T.sending = false; $("talkSend").disabled = false; $("talkSend").classList.remove("wait"); }
+    const m = T.reply ? T.msgs.get(T.reply) || T.replyTo : null;
+    const o = { key: newKey(), text, to: m ? { id: m.id, nick: m.mine ? "вы" : m.nick, text: m.text.slice(0, 140) } : null, quote: T.quote, card: T.card };
+    T.out.push(o);
+    input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
+    push(o, force);
   }
 
   function hold(h, boxId, inputId, again) {

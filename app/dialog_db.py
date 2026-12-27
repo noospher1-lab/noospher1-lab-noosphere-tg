@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS d_turns (
     round      INTEGER NOT NULL,
     role       TEXT NOT NULL,          -- user | facilitator
     text       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    key        TEXT NOT NULL DEFAULT ''   -- метка с телефона: повтор не сохраняется второй раз
 );
 CREATE INDEX IF NOT EXISTS d_turns_p ON d_turns (dialog_id, pid, round);
 -- позиция участника, как её понял ИИ и подтвердил человек
@@ -129,6 +130,8 @@ async def init():
     await _c().executescript(SCHEMA)
     if not any(r["name"] == "mode" for r in await _all("PRAGMA table_info(d_dialogs)")):
         await _c().execute("ALTER TABLE d_dialogs ADD COLUMN mode TEXT NOT NULL DEFAULT 'rounds'")
+    if not any(r["name"] == "key" for r in await _all("PRAGMA table_info(d_turns)")):
+        await _c().execute("ALTER TABLE d_turns ADD COLUMN key TEXT NOT NULL DEFAULT ''")
     await _c().commit()
 
 
@@ -239,13 +242,13 @@ async def nick_taken(dialog_id: int, nick: str) -> bool:
 
 # --- разговор с фасилитатором ---------------------------------------------------
 
-async def add_turn(dialog_id: int, pid: str, rnd: int, role: str, text: str) -> int:
-    return await _run("INSERT INTO d_turns (dialog_id, pid, round, role, text, created_at) VALUES (?,?,?,?,?,?)",
-                      (dialog_id, pid, rnd, role, text, _now()))
+async def add_turn(dialog_id: int, pid: str, rnd: int, role: str, text: str, key: str = "") -> int:
+    return await _run("INSERT INTO d_turns (dialog_id, pid, round, role, text, created_at, key) VALUES (?,?,?,?,?,?,?)",
+                      (dialog_id, pid, rnd, role, text, _now(), key))
 
 
 async def turns(dialog_id: int, pid: str, rnd: int) -> list[dict]:
-    return await _all("SELECT id, role, text FROM d_turns WHERE dialog_id=? AND pid=? AND round=? ORDER BY id",
+    return await _all("SELECT id, role, text, key FROM d_turns WHERE dialog_id=? AND pid=? AND round=? ORDER BY id",
                       (dialog_id, pid, rnd))
 
 

@@ -237,6 +237,12 @@ mark { background: var(--warn); color: #15191d; border-radius: 3px; }
 .onmap b { font-weight: 600; } #talkStrip button.pr b { color: var(--prop); }
 :root { --prop: #8a5bd6; } @media (prefers-color-scheme: dark) { :root { --prop: #b794f4; } }
 
+#talkOut { display: flex; flex-direction: column; gap: 12px; } #talkOut:not(:empty) { margin-top: 12px; }
+.tfoot .only { font-size: 13px; color: var(--hint); }
+.notsent { color: var(--bad); font-size: 14px; } .sendst { font-size: 13px; color: var(--hint); display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; justify-content: flex-end; }
+.sendst.bad { color: var(--bad); } .sendst button { border: 0; background: none; color: var(--link); font-size: 14px; padding: 6px 0; cursor: pointer; }
+.tmsg.out .bub { opacity: .75; } .messages .sendst { align-self: flex-end; max-width: 86%; margin-top: -4px; }
+
 .toast { position: fixed; left: 16px; right: 16px; bottom: calc(18px + env(safe-area-inset-bottom, 0)); background: var(--fg); color: var(--bg);
          border-radius: 12px; padding: 11px 14px; font-size: 14px; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.2); }
 .busy { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 70%, transparent); display: flex; flex-direction: column;

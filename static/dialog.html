@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=13">
+<link rel="stylesheet" href="/static/dialog.css?v=14">
 </head>
 <body>
 <header id="top">
@@ -78,6 +78,7 @@
     <button type="button" class="mic" id="firstMic" aria-label="Сказать голосом" hidden></button>
   </div>
   <div class="holdbox" id="firstHold" role="alert" hidden></div>
+  <p class="notsent" id="firstFail" role="alert" hidden></p>
   <button type="button" class="primary" id="firstSend">Ответить</button>
   <p class="hint center" id="firstCount"></p>
 </section>
@@ -94,6 +95,7 @@
     <button type="button" class="link small" id="talkOlder" hidden>Показать раньше</button>
     <div id="talkEmpty" hidden><p>Пока никто не написал. Начните вы: что думаете и почему?</p></div>
     <div id="talkMsgs" aria-live="polite"></div>
+    <div id="talkOut" aria-live="polite"></div>
   </div>
   <button type="button" id="talkDown" hidden>Новые сообщения ↓</button>
   <div id="talkOff" hidden>Нет связи. Переподключаюсь…</div>
@@ -213,7 +215,7 @@
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=11"></script>
-<script src="/static/dialog.js?v=13"></script>
+<script src="/static/chat.js?v=12"></script>
+<script src="/static/dialog.js?v=14"></script>
 </body>
 </html>

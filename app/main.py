@@ -14,7 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ai, auth, chat, config, db, dialog, dialog_db, embed, hub, links, mapper, placement, regions, settings, tg
+from . import alarm, ai, auth, chat, config, db, dialog, dialog_db, embed, hub, links, mapper, placement, regions, settings, tg
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("noo")
@@ -35,6 +35,7 @@ async def lifespan(app: FastAPI):
     await dialog_db.init()
     await chat.init()
     await dialog.remind.init()
+    await chat.resume()          # не разобранное до остановки
     state["queue"] = asyncio.Queue()
     tasks = [asyncio.create_task(update_consumer())]
     bot = make_bot()
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI):
         state["me"] = await bot.call("getMe")
         await setup_bot(bot)
         tasks.append(asyncio.create_task(dialog.remind.loop(bot, dialog.open_button)))
+        tasks.append(asyncio.create_task(alarm.loop(lambda to, text: bot.call("sendMessage", chat_id=to, text=text))))
         if config.PUBLIC_URL:
             await bot.call("setWebhook", url=f"{config.PUBLIC_URL}/tg/webhook",
                            secret_token=config.webhook_secret(), allowed_updates=ALLOWED_UPDATES)
@@ -63,6 +65,7 @@ async def lifespan(app: FastAPI):
         for t in tasks:
             t.cancel()
         await chat.stop()
+        alarm.reset()
         if bot:
             await bot.close()
         await db.close()
@@ -97,6 +100,7 @@ async def setup_bot(bot):
                 {"command": "round", "description": "Закрыть раунд: /round N"},
                 {"command": "report", "description": "Отчёт о тесте: /report N"},
                 {"command": "resort", "description": "Разложить чат по карте заново: /resort N"},
+                {"command": "speed", "description": "Сравнить быструю и вдумчивую раскладку: /speed N"},
                 {"command": "dhelp", "description": "Все команды обсуждений"},
                 {"command": "start", "description": "Начать обсуждение"},
                 {"command": "remind", "description": "Присылать сводку раз в день"},

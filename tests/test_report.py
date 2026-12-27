@@ -76,7 +76,7 @@ def test_money_is_split_between_people(chat):
     s = journal.shares(rows)          # 1.2 + 0.4 + 0.2 + 1.2 = 3.0
     assert round(s[a]["usd"], 6) == 2.0 and round(s[b]["usd"], 6) == 1.1 and s[a]["calls"] == 1 and s[b]["calls"] == 3
     page = report(chat)
-    assert "Всего $3.10" in page and "новая-модель" in page and "529" in page and "3.100" in page
+    assert "всего $3.100" in page and "новая-модель" in page and "529" in page and "3.100" in page
 
 
 def test_every_model_call_is_logged(monkeypatch):
@@ -125,3 +125,49 @@ def test_report_command_is_for_admin(chat):
             break
         time.sleep(0.02)
     assert sent[0][0] == "report-1.html" and sent[0][2] == "text/html" and "«Да» → «Нет»" in sent[0][1]
+
+
+def test_each_message_has_its_own_price(chat):
+    from app import facil, journal
+    chat.box["place"] = by_text
+    a = say(chat, 0, "да, потому: " + "налоги " * 60).json()["id"]
+    b = say(chat, 1, "нет").json()["id"]
+    settled(chat)
+
+    async def spend():
+        journal.FOR.set((1, ("x", "y")))
+        journal.MIDS.set((a, b))
+        journal.PARTS.set({"instruction": 9000, "map": 3000, "text": 1000})
+        await journal.ai("place", "claude-opus-5-6", time.monotonic(), NS(input_tokens=4000, output_tokens=1000, cache_read_input_tokens=5000, cache_creation_input_tokens=0,
+                                                                         output_tokens_details=NS(thinking_tokens=800)))
+        journal.FOR.set((1, ("y",))); journal.MIDS.set(()); journal.PARTS.set({"instruction": 100, "text": 100})
+        await journal.ai("check", "claude-haiku-4-5", time.monotonic(), NS(input_tokens=1000, output_tokens=0))
+        await journal.checked(1, "y", b)
+    chat.portal.call(spend)
+    rows = db(chat, "SELECT * FROM d_ai")
+    s = journal.split(rows[0])
+    assert {k: round(v, 6) for k, v in s.items()} == {"instruction": .001, "map": .012, "text": .004, "think": .016, "answer": .004}
+    assert abs(sum(s.values()) - journal.cost(rows[0])) < 1e-9
+    per = journal.by_message(rows)
+    assert round(per[a]["usd"], 6) == .0185 and round(per[b]["usd"], 6) == .0195 and per[a]["map"] == 3000
+    page = report(chat)
+    assert "Размышление ИИ: 43%" in page and "до 700 знаков" in page and "Расход не записан" not in page
+    assert "2 вызовов ИИ" in page and "$0.019 на человека" in page
+
+
+def test_request_parts_are_measured_without_texts(monkeypatch):
+    from app import facil, journal
+    seen = []
+
+    async def ai(*a):
+        seen.append(dict(journal.PARTS.get()))
+    monkeypatch.setattr(journal, "ai", ai)
+
+    async def create(**kw):
+        return NS(content=[NS(type="text", text="{}")], stop_reason="end_turn", usage=None)
+    monkeypatch.setattr(facil, "_client", NS(messages=NS(create=create)))
+
+    async def go():
+        await facil.place_messages({"map": [{"id": 1, "text": "секрет"}], "new": [{"text": "тайна"}], "context": []})
+    asyncio.run(go())
+    assert set(seen[0]) == {"instruction", "map", "text"} and all(isinstance(v, int) for v in seen[0].values())

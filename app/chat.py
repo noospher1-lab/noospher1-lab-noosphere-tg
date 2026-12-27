@@ -25,7 +25,7 @@ import time
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from . import cards, config, dialog, dialog_db as ddb, facil, journal, stance
+from . import alarm, cards, config, dialog, dialog_db as ddb, embed, facil, journal, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS d_chat (
     via_ai     INTEGER NOT NULL DEFAULT 0,        -- позиция, сформулированная с фасилитатором
     state      TEXT NOT NULL DEFAULT 'pending',   -- pending | linked | ignored | detached | hidden
     keep       INTEGER NOT NULL DEFAULT 0,        -- автор ответил, что позицию не менял
+    key        TEXT NOT NULL DEFAULT '',          -- метка с телефона: повторная отправка не создаёт второго сообщения
     about_el   INTEGER,                           -- ответ на карточку: на какой именно довод
     hour       INTEGER NOT NULL
 );
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS d_chat_off (       -- автор снял мысль 
 ON_POSITION = ("for", "against", "if", "example")
 ON_PROPOSAL = ("problem",) + ON_POSITION
 MAX_PLACES = 6
+RETRY_MAX = 300
 PAGE = 80
 BATCH = 15
 MAX_POSITIONS = 12
@@ -84,6 +86,8 @@ _ver: dict[int, int] = {}
 _wake: dict[int, asyncio.Event] = {}
 _tasks: dict[int, asyncio.Task] = {}
 _locks: dict[int, asyncio.Lock] = {}     # раскладывает кто-то один
+_sending: dict[tuple, asyncio.Lock] = {}
+_stuck: set[int] = set()                 # где ИИ сейчас не разбирает: участники видят «разберём позже»
 _recent: dict[str, list[float]] = {}     # частота сообщений участника за минуту
 
 
@@ -92,9 +96,10 @@ async def init():
     await c.executescript(SCHEMA)
     fresh = not await ddb._one("SELECT 1 FROM d_chat_off LIMIT 1", ())
     have = {r["name"] for r in await ddb._all("PRAGMA table_info(d_chat)")}
-    for col, kind in (("keep", "INTEGER NOT NULL DEFAULT 0"), ("quote", "TEXT NOT NULL DEFAULT ''"), ("about_el", "INTEGER")):
+    for col, kind in (("keep", "INTEGER NOT NULL DEFAULT 0"), ("quote", "TEXT NOT NULL DEFAULT ''"), ("about_el", "INTEGER"), ("key", "TEXT NOT NULL DEFAULT ''")):
         if col not in have:
             await c.execute(f"ALTER TABLE d_chat ADD COLUMN {col} {kind}")
+    await c.execute("CREATE UNIQUE INDEX IF NOT EXISTS d_chat_key ON d_chat (dialog_id, pid, key) WHERE key<>''")
     await c.commit()
     await stance.init()
     await cards.init()
@@ -216,7 +221,7 @@ async def _state(did: int, pid: str, first: int) -> dict:
 
 
 FIRST = "(m.id = (SELECT MIN(f.id) FROM d_chat f WHERE f.dialog_id=m.dialog_id AND f.pid=m.pid))"
-SELECT = (f"SELECT m.id, m.pid, m.text, m.state, m.via_ai, {FIRST} AS first, p.nick, m.quote, r.id AS rid, r.text AS rtext, r.state AS rstate, "
+SELECT = (f"SELECT m.id, m.pid, m.text, m.state, m.via_ai, m.key, {FIRST} AS first, p.nick, m.quote, r.id AS rid, r.text AS rtext, r.state AS rstate, "
           "rp.nick AS rnick FROM d_chat m JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
           "LEFT JOIN d_chat r ON r.id=m.parent_id "
           "LEFT JOIN d_participants rp ON rp.dialog_id=r.dialog_id AND rp.pid=r.pid WHERE m.dialog_id=? ")
@@ -225,6 +230,7 @@ HIDDEN = "Сообщение скрыто организатором."
 
 def _msg(r: dict, pid: str) -> dict:
     return {"id": r["id"], "nick": r["nick"], "mine": r["pid"] == pid, "via_ai": bool(r["via_ai"]), "first": bool(r["first"]),
+            **({"key": r["key"]} if r["key"] and r["pid"] == pid else {}),
             "text": HIDDEN if r["state"] == "hidden" else r["text"],
             "reply": {"id": r["rid"], "nick": r["rnick"], "part": bool(r["quote"]) and r["rstate"] != "hidden",
                       "text": HIDDEN if r["rstate"] == "hidden" else r["quote"] or r["rtext"][:140]} if r["rid"] else None}
@@ -278,7 +284,7 @@ async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, 
         ver = _version(dialog_id)
         rows = await ddb._all(SELECT + "AND m.id>? ORDER BY m.id LIMIT 500", (dialog_id, after))
         if ver == v and not rows:
-            return {"v": v, "same": True}
+            return {"v": v, "same": True}          # «ИИ не отвечает» меняет версию, поэтому сюда не попадёт
     else:
         ver = _version(dialog_id)
         rows = await ddb._all(SELECT + "ORDER BY m.id DESC LIMIT ?", (dialog_id, PAGE))
@@ -289,7 +295,7 @@ async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, 
     return {"v": ver, "msgs": [_msg(r, p["pid"]) for r in rows], "older": not v and len(rows) == PAGE,
             "states": await _state(dialog_id, p["pid"], first), "map": await _map_for(d, p["pid"]),
             "cards": [] if d["status"] == "closed" else await cards.read(dialog_id, p["pid"]),
-            "nick": p["nick"], "closed": d["status"] == "closed"}
+            "stuck": dialog_id in _stuck, "nick": p["nick"], "closed": d["status"] == "closed"}
 
 
 async def _limit(did: int, pid: str):
@@ -305,9 +311,9 @@ async def _limit(did: int, pid: str):
 
 
 async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False, quote: str = "",
-               about: int | None = None) -> int:
-    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, hour) VALUES (?,?,?,?,?,?,?,?)",
-                         (did, pid, parent, quote, text, int(via_ai), about, int(time.time()) // 3600))
+               about: int | None = None, key: str = "") -> int:
+    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, key, hour) VALUES (?,?,?,?,?,?,?,?,?)",
+                         (did, pid, parent, quote, text, int(via_ai), about, key, int(time.time()) // 3600))
     bump(did)
     kick(did)
     return mid
@@ -326,8 +332,7 @@ async def check(did: int, pid: str, text: str) -> dict | None:
             return held
         except Exception as e:
             log.warning("проверка перед отправкой не ответила: %s", type(e).__name__)
-    raise HTTPException(503, "Проверка на личные данные сейчас не отвечает. Сообщение не отправлено, "
-                             "текст остался у вас. Попробуйте ещё раз.")
+    raise HTTPException(503, "Проверка на личные данные сейчас не отвечает. Попробуйте позже.")
 
 
 @router.post("/api/d/{dialog_id}/chat")
@@ -338,7 +343,19 @@ async def send(dialog_id: int, request: Request, x_pass: str | None = Header(Non
         raise HTTPException(403, "Сначала примите правила: закройте и откройте обсуждение заново.")
     b = await dialog._body(request)
     text = dialog._text(b, "text", MAX_LEN)
-    parent = b.get("parent_id")
+    parent, key = b.get("parent_id"), dialog._key(b)
+    if key:       # ответ сервера мог потеряться по дороге: второй раз то же самое не публикуем
+        async with _sending.setdefault((p["pid"], key), asyncio.Lock()):
+            try:
+                had = await ddb._one("SELECT id FROM d_chat WHERE dialog_id=? AND pid=? AND key=?", (dialog_id, p["pid"], key))
+                return {"id": had["id"]} if had else await _publish(d, p, b, text, parent, key)
+            finally:
+                _sending.pop((p["pid"], key), None)
+    return await _publish(d, p, b, text, parent, "")
+
+
+async def _publish(d: dict, p: dict, b: dict, text: str, parent, key: str) -> dict:
+    dialog_id = d["id"]
     if not await _answered(dialog_id, p["pid"]):
         if parent is not None:
             raise HTTPException(403, "Сначала ответьте на вопрос сами.")
@@ -362,7 +379,9 @@ async def send(dialog_id: int, request: Request, x_pass: str | None = Header(Non
         await cards.answered(dialog_id, p["pid"], parent)
     if card:
         await cards.close(card["id"], "answered")
-    return {"id": await post(dialog_id, p["pid"], text, parent, quote=quote, about=card["el"] if card else None)}
+    mid = await post(dialog_id, p["pid"], text, parent, quote=quote, about=card["el"] if card else None, key=key)
+    await journal.checked(dialog_id, p["pid"], mid)
+    return {"id": mid}
 
 
 @router.get("/api/d/{dialog_id}/chat/more")
@@ -530,17 +549,34 @@ async def _work(did: int):
     while True:
         await asyncio.sleep(config.CHAT_DEBOUNCE)      # собрать соседние сообщения в один вызов
         try:
-            if not await map_pass(did):
-                return
+            more = await map_pass(did)
             fails = 0
+            if did in _stuck:
+                _stuck.discard(did)
+                bump(did)
+            if not more:
+                return
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as e:
             fails += 1
             log.warning("раскладка чата %s не удалась (%s)", did, fails, exc_info=True)
-            if fails >= 4:
-                return      # повторится со следующим сообщением или при открытии чата
-            await asyncio.sleep(10 * fails)
+            if did not in _stuck:
+                _stuck.add(did)
+                bump(did)
+            # ИИ недоступен — стучимся, пока не ответит. Отвечает негодным — каждая попытка стоит денег, поэтому редко.
+            await asyncio.sleep(min(10 * 2 ** min(fails - 1, 5), RETRY_MAX) if alarm.kind(e) or fails < 4 else 3600)
+
+
+async def resume():
+    """Разобрать то, что осталось: после перезапуска или когда ИИ снова заработал."""
+    for r in await ddb._all("SELECT DISTINCT m.dialog_id AS id FROM d_chat m JOIN d_dialogs d ON d.id=m.dialog_id "
+                            "WHERE m.state='pending' AND d.status<>'closed'", ()):
+        t = _tasks.get(r["id"])
+        if t and t is not asyncio.current_task() and r["id"] in _stuck:
+            t.cancel()          # спит до следующей попытки
+            _tasks.pop(r["id"])
+        kick(r["id"])
 
 
 async def map_pass(did: int) -> bool:
@@ -581,10 +617,53 @@ async def resort(did: int, mid: int | None = None) -> int:
         return len(rows)
 
 
-async def _place(did: int, new: list[dict], again: bool = False):
+async def compare(did: int, efforts=("medium", "low"), last: int = 8) -> list[dict]:
+    """Те же сообщения при разной глубине размышления. Карту не меняет: показывает время, цену и куда легли мысли."""
+    rows = await ddb._all("SELECT * FROM (SELECT * FROM d_chat WHERE dialog_id=? AND state='linked' ORDER BY id DESC LIMIT ?) ORDER BY id", (did, last))
+    out = []
+    for e in efforts if rows else ():
+        async with _locks.setdefault(did, asyncio.Lock()):
+            t0 = time.monotonic()
+            data, els = await _place(did, rows, again=True, dry=e)
+        r = await ddb._one("SELECT * FROM d_ai WHERE dialog_id=? AND what='place' ORDER BY id DESC LIMIT 1", (did,))
+        got = {x["id"]: [(p.get("side") or p.get("new") or (els.get(p.get("element")) or {}).get("side") or (els.get(p.get("element")) or {}).get("type") or "?",
+                          p.get("text") or (els.get(p.get("element")) or {}).get("text") or "") for p in x.get("places") or [] if isinstance(p, dict)]
+               for x in data.get("messages") or [] if isinstance(x, dict) and "id" in x}
+        out.append({"effort": e, "sec": time.monotonic() - t0, "usd": (journal.cost(r) or 0) if r else 0, "got": got})
+    return out
+
+
+BIG_MAP, NEAR = 60, 30
+
+
+async def _near(els: dict, new: list[dict], must: set[int]) -> set[int]:
+    """Какие мысли показать ИИ, когда карта разрослась. Позиции, предложения и вопросы видны все, из доводов — близкие
+    по смыслу к новым сообщениям. Модели смысла нет — показываем всё: лучше дороже, чем плодить дубли."""
+    args = [e for e in els.values() if e["type"] == "argument"]
+    if len(args) <= BIG_MAP:
+        return set(els)
+    if embed.status() != "ready":
+        embed.warm()
+        return set(els)
+    pieces = [x.strip() for m in new for x in re.split(r"(?<=[.!?…])\s+|\n+", m["text"]) if x.strip()][:60]
+    vs = await embed.embed_texts(pieces + [e["text"] for e in args])
+    if not vs:
+        return set(els)
+    qs, avs = vs[:len(pieces)], vs[len(pieces):]
+    best = sorted(zip(args, avs), key=lambda x: -max((embed.cos(q, x[1]) for q in qs), default=0))[:NEAR + 5 * len(new)]
+    keep = {e["id"] for e in els.values() if e["type"] != "argument"} | {e["id"] for e, _ in best} | (must & set(els))
+    for i in list(keep):
+        while els[i]["parent_id"] in els and els[i]["parent_id"] not in keep:
+            i = els[i]["parent_id"]
+            keep.add(i)
+    return keep
+
+
+async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
     mids = [m["id"] for m in new]
     empty = await _orphans(did, mids) if again else set()
     journal.FOR.set((did, tuple(m["pid"] for m in new)))
+    journal.MIDS.set(tuple(mids))
     d = await ddb.get_dialog(did)
     els = {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,)) if e["id"] not in empty}
     alias: dict[str, str] = {}
@@ -606,15 +685,21 @@ async def _place(did: int, new: list[dict], again: bool = False):
         st = await stance.of(did, m["pid"])
         items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, "text": m["text"],
                       "position_now": st["el_id"] if st else None, "brought": await cards.seen(did, m["pid"]), **({"position_unchanged": True} if m["keep"] else {})})
+    must = {i for m in items for i in (m["reply_to"] or {}).get("elements", []) + [(m["reply_to"] or {}).get("about")] if i}
+    must |= {r["el_id"] for m in new for r in await ddb._all("SELECT DISTINCT l.el_id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id "
+                                                             "WHERE c.dialog_id=? AND c.pid=?", (did, m["pid"]))}
+    show = await _near(els, new, must)
     data = await facil.place_messages({
         "question": d["question"],
         "map": [{"id": e["id"], "type": e["type"], "text": e["text"],
                  **({} if e["type"] != "argument" else {"question": e["parent_id"]} if e["side"] == "about" else
                     {} if e["parent_id"] not in els else
                     {els[e["parent_id"]]["type"]: e["parent_id"], "side": e["side"]})}
-                for e in els.values()],
+                for e in els.values() if e["id"] in show],
         "context": [{"who": who(m["pid"]), "text": m["text"][:300]} for m in reversed(before)],
-        "new": items})
+        "new": items}, **({"effort": dry} if dry else {}))
+    if dry:
+        return data, els
     if again:
         q = ",".join("?" * len(mids))
         if not isinstance(data.get("messages"), list) or not data["messages"]:
@@ -739,4 +824,4 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
 async def stop():
     for t in _tasks.values():
         t.cancel()
-    _locks.clear(); _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()
+    _locks.clear(); _stuck.clear(); _sending.clear(); _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()

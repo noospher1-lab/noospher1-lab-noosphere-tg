@@ -77,6 +77,9 @@ def client(tmp_path, monkeypatch):
         async def close(self):
             pass
 
+    async def ping():
+        pass
+    monkeypatch.setattr(facil, "ping", ping)          # тесты в сеть не ходят
     monkeypatch.setattr(main, "make_bot", lambda: FakeBot())
     from fastapi.testclient import TestClient
     with TestClient(main.app) as c:

@@ -11,11 +11,13 @@ SIDES = {"for": "довод за", "against": "довод против", "about"
 TYPES = {"position": "позиция", "question": "вопрос", "proposal": "предложение"}
 STATES = {"pending": "ИИ ещё не разобрал", "ignored": "ИИ решил: не по делу", "detached": "автор снял с карты", "hidden": "скрыто организатором"}
 WHAT = {"place": "Раскладка по карте", "check": "Проверка перед отправкой", "talk": "Разговор с ИИ", "summary": "Формулировка позиции", "other": "Прочее"}
+PART = {"instruction": "Инструкция для ИИ", "map": "Карта", "text": "Сами сообщения", "near": "Соседние сообщения и справка", "think": "Размышление ИИ",
+        "answer": "Ответ ИИ", "other": "Вход без разбивки (старые записи)"}
 CARD = {"new": "не тронуто", "later": "«Подумаю»", "answered": "ответил", "agreed": "согласился", "skipped": "пропустил"}
 CSS = """:root{--bg:#fff;--fg:#15191d;--hint:#66717c;--box:#f2f4f6;--line:#d9dee3;--bad:#c23b34;--accent:#2d74da}
 @media(prefers-color-scheme:dark){:root{--bg:#17212b;--fg:#eef1f4;--hint:#93a2b1;--box:#0f171f;--line:#2b3947;--bad:#f06a62;--accent:#6aa7f5}}
 *{box-sizing:border-box}body{margin:0 auto;max-width:900px;padding:20px 16px 60px;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
-h1{font-size:26px;margin:0}h2{font-size:20px;margin:36px 0 10px}p{margin:6px 0}.hint{color:var(--hint);font-size:14px}
+h1{font-size:26px;margin:0}h2{font-size:20px;margin:36px 0 10px}h3{font-size:16px;margin:22px 0 6px}p{margin:6px 0}.hint{color:var(--hint);font-size:14px}
 nav{display:flex;flex-wrap:wrap;gap:6px 16px;margin:14px 0}a{color:var(--accent)}
 .wrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:15px}td,th{text-align:left;padding:7px 10px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--hint);font-weight:500}
 td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
@@ -132,11 +134,39 @@ async def build(d: dict) -> str:
         usd = sum(c or 0 for c in cs)
         ok = sorted(r["ms"] for r in rs if not r["err"])
         rows.append([title, len(rs), sum(bool(r["err"]) for r in rs), f"{ok[len(ok) // 2] / 1000:.1f}" if ok else "", f"{ok[-1] / 1000:.1f}" if ok else "", f"{usd:.3f}"])
-    since = min((r["hour"] for r in ai), default=0)
-    paid = [m for m in msgs if ai and m["hour"] >= since]        # сообщения до появления журнала не считаем
-    section("money", "Деньги и скорость", _table(["Работа ИИ", "Вызовов", "Сбоев", "Обычно, с", "Дольше всего, с", "Долларов"], rows, {1, 2, 3, 4, 5}),
-            f"<p>Всего ${total:.2f}" + (f", это ${total / len(paid):.3f} на сообщение и ${total / len({m['pid'] for m in paid}):.2f} на человека" if paid else "") + ".</p>",
-            '<p class="hint">Посчитано с запуска журнала по расходу токенов и прайсу Anthropic на 27.12.2026.' +
+    used = {x for r in ai for x in r["pids"].split(",") if x}
+    since = time.strftime("%d.%m, %H:00", time.localtime(min(r["hour"] for r in ai) * 3600)) if ai else ""
+    money = lambda v: f"{v:.4f}"
+    per = journal.by_message(ai)
+    unpriced = [m for m in msgs if m["id"] not in per]
+    whole: dict[str, float] = {}
+    for r in ai:
+        for k, v in journal.split(r).items():
+            whole[k] = whole.get(k, 0) + v
+    top = sorted((m for m in msgs if m["id"] in per), key=lambda m: -per[m["id"]]["usd"])[:10]
+
+    def why(p):
+        k = max(p["parts"], key=p["parts"].get, default=None)
+        return f"{PART[k]}: {p['parts'][k] / p['usd'] * 100:.0f}%" if k and p["usd"] else ""
+    sizes = []
+    for lo, hi in ((0, 100), (100, 300), (300, 700), (700, 10 ** 9)):
+        xs = [per[m["id"]]["usd"] for m in msgs if m["id"] in per and lo <= len(m["text"]) < hi]
+        if xs:
+            sizes.append([f"до {hi} знаков" if hi < 10 ** 9 else f"от {lo} знаков", len(xs), money(sum(xs) / len(xs))])
+    tok = [[WHAT[k], *(f"{sum(r[c] for r in ai if r['what'] == k):,}".replace(",", " ") for c in ("tin", "cread", "cwrite", "think")),
+            f"{sum(max(0, r['tout'] - r['think']) for r in ai if r['what'] == k):,}".replace(",", " ")] for k in WHAT if any(r["what"] == k for r in ai)]
+    section("money", "Деньги и скорость",
+            f"<p>С {since}: {len(ai)} вызовов ИИ, {len(used)} чел., всего ${total:.3f}" + (f", в среднем ${sum(v['usd'] for k, v in shares.items() if k) / len(used):.3f} на человека" if used else "") + ".</p>" if ai else "<p>ИИ ещё не вызывали.</p>",
+            _table(["Работа ИИ", "Вызовов", "Сбоев", "Обычно, с", "Дольше всего, с", "Долларов"], rows, {1, 2, 3, 4, 5}),
+            "<h3>На что уходят деньги</h3>", _table(["Часть", "Долларов", "Доля"], [
+                [PART[k], money(v), f"{v / total * 100:.0f}%" if total else ""] for k, v in sorted(whole.items(), key=lambda x: -x[1]) if v], {1, 2}),
+            "<h3>Самые дорогие сообщения</h3>", _table(["№", "Ник", "Знаков", "Карта, знаков", "Раз разбирали", "Долларов", "Больше всего"], [
+                [m["id"], name(m["pid"]), len(m["text"]), per[m["id"]]["map"] or "", per[m["id"]]["times"], money(per[m["id"]]["usd"]), why(per[m["id"]])] for m in top], {0, 2, 3, 4, 5}) if top else "",
+            "<h3>Цена и длина сообщения</h3>" + _table(["Длина", "Сообщений", "В среднем, долларов"], sizes, {1, 2}) if sizes else "",
+            f"<p>Расход не записан у сообщений: {h(', '.join('№' + str(m['id']) for m in unpriced))}. Их разбирали до того, как бот начал записывать расход по сообщениям.</p>" if unpriced else "",
+            "<details><summary>Токены</summary>", _table(["Работа ИИ", "Вход", "Из кэша", "Запись в кэш", "Размышление", "Ответ"], tok, {1, 2, 3, 4, 5}), "</details>",
+            '<p class="hint">Суммы точные: расход токенов по прайсу Anthropic на 27.12.2026. Доли частей входа приблизительные, по их длине. '
+            "Один вызов может разобрать несколько сообщений, тогда цена делится между ними поровну." +
             (f" Нет цены для: {h(', '.join(sorted(unknown)))}." if unknown else "") + "</p>")
 
     fails: dict[tuple, list] = {}
