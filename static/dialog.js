@@ -264,10 +264,16 @@ function renderWelcome() {
   $("getPass").disabled = !inTg || i.status === "closed";
   if (!inTg) $("getPass").textContent = "Пропуск выдаётся в Telegram";
   if (i.status === "closed") $("getPass").textContent = "Обсуждение завершено";
+  // пропуск уже есть, осталось принять правила: их ввели позже или вход был по резервному коду
+  const inside = !!S.pass;
+  if (inside) { $("getPass").disabled = false; $("getPass").textContent = "Согласен с правилами, дальше"; }
+  $("haveBackup").hidden = inside; if (inside) $("codeField").hidden = $("restoreBox").hidden = true;
   show("welcome");
 }
 
 async function getPass() {
+  S.agreed = true;
+  if (S.pass) { try { await enter(); } catch (e) { toast(e.message, 5000); } return; }
   busy("Получаю пропуск…");
   try {
     const pass = await obtainPass($("code").value.trim());
@@ -309,7 +315,13 @@ function cardView(c, opts = {}) {
 
 /** После входа: в обсуждении с общим чатом сразу чат, иначе главная. */
 async function enter() {
-  await loadHome();
+  busy("Загрузка…");
+  try {
+    S.me = await api("/me");
+    if (S.me.rules === false && S.agreed) { await api("/rules", { method: "POST", body: {} }); S.me.rules = true; }
+  } finally { busy(""); }
+  if (S.me.rules === false) { renderWelcome(); return; }
+  renderHome();
   if (S.info.mode === "chat") Talk.open();
 }
 
@@ -634,6 +646,7 @@ function dialogId() {
 
 function wire() {
   $("getPass").onclick = getPass;
+  $("rulesNo").onclick = () => { toast("Без согласия с правилами участвовать нельзя. Можно просто закрыть окно.", 5000); };
   $("haveBackup").onclick = () => { $("restoreBox").hidden = !$("restoreBox").hidden; };
   $("restoreBtn").onclick = restore;
   $("copyBackup").onclick = async () => {

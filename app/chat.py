@@ -301,6 +301,8 @@ async def check(text: str) -> dict | None:
 async def send(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
     d, p = await _enter(dialog_id, x_pass)
     dialog._writable(d)
+    if not await dialog._agreed(d, p["pid"]):
+        raise HTTPException(403, "Сначала примите правила: закройте и откройте обсуждение заново.")
     b = await dialog._body(request)
     text = dialog._text(b, "text", MAX_LEN)
     parent = b.get("parent_id")

@@ -100,6 +100,22 @@ async def _me(d: dict, x_pass: str | None) -> dict:
     return p
 
 
+RULES_V = 1        # изменились правила — поднять число, и их покажут всем заново
+
+
+async def _agreed(d: dict, pid: str) -> bool:
+    return not config.RULES or d["status"] == "closed" or bool(await ddb._one(
+        "SELECT 1 FROM d_rules WHERE dialog_id=? AND pid=? AND v=?", (d["id"], pid, RULES_V)))
+
+
+async def _author(d: dict, x_pass: str | None) -> dict:
+    """Участник, который собирается что-то написать: сначала правила."""
+    p = await _me(d, x_pass)
+    if not await _agreed(d, p["pid"]):
+        raise HTTPException(403, "Сначала примите правила: закройте и откройте обсуждение заново.")
+    return p
+
+
 def _writable(d: dict):
     if d["status"] == "closed":
         raise HTTPException(409, "Обсуждение завершено. Карта открыта для чтения.")
@@ -243,6 +259,14 @@ def _card_out(c: dict) -> dict:
     return {"id": c["id"], "title": c["title"], "theses": c["theses"], "replies": c["replies"]}
 
 
+@router.post("/api/d/{dialog_id}/rules")
+async def rules(dialog_id: int, x_pass: str | None = Header(None)):
+    d = await _dialog(dialog_id)
+    p = await _me(d, x_pass)
+    await ddb._run("INSERT OR IGNORE INTO d_rules (dialog_id, pid, v) VALUES (?,?,?)", (dialog_id, p["pid"], RULES_V))
+    return {"ok": True}
+
+
 @router.get("/api/d/{dialog_id}/me")
 async def me(dialog_id: int, x_pass: str | None = Header(None)):
     d = await _dialog(dialog_id)
@@ -260,7 +284,7 @@ async def me(dialog_id: int, x_pass: str | None = Header(None)):
     done = {r["card_id"]: r for r in await ddb.my_responses(dialog_id, pid, rnd)}
     others = [c for c in _order(pid, rnd, [c["id"] for c in cards if c["id"] not in mine])]
     return {
-        "nick": p["nick"], "round": rnd, "status": d["status"], "closing": dialog_id in _closing,
+        "nick": p["nick"], "rules": await _agreed(d, pid), "round": rnd, "status": d["status"], "closing": dialog_id in _closing,
         "statement": {"id": st["id"], "theses": st["theses"], "round": st["round"]} if st else None,
         "draft": {"id": dr["id"], "theses": dr["theses"]} if dr else None,
         "turns": [{"role": t["role"], "text": t["text"]} for t in await ddb.turns(dialog_id, pid, rnd)],
@@ -289,7 +313,7 @@ def _opener(previous: list[str] | None) -> str:
 async def start(dialog_id: int, x_pass: str | None = Header(None)):
     d = await _dialog(dialog_id)
     _writable(d)
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     if not await ddb.turns(dialog_id, p["pid"], d["round"]):
         st = await ddb.current_statement(dialog_id, p["pid"])
         await ddb.add_turn(dialog_id, p["pid"], d["round"], "facilitator", _opener(st["theses"] if st else None))
@@ -301,7 +325,7 @@ async def say(dialog_id: int, request: Request, x_pass: str | None = Header(None
     d = await _dialog(dialog_id)
     _writable(d)
     _need_ai()
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     text = _text(await _body(request), "text", 4000)
     pid, rnd = p["pid"], d["round"]
     if await ddb.count_user_turns(dialog_id, pid, rnd) >= config.DIALOG_TURNS_PER_ROUND:
@@ -322,7 +346,7 @@ async def summary(dialog_id: int, request: Request, x_pass: str | None = Header(
     d = await _dialog(dialog_id)
     _writable(d)
     _need_ai()
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     b = await _body(request)
     correction = _text(b, "correction", 2000, required=False) or None
     pid, rnd = p["pid"], d["round"]
@@ -341,7 +365,7 @@ async def confirm(dialog_id: int, request: Request, x_pass: str | None = Header(
     сохраняются его слова: правка человека важнее формулировки ИИ."""
     d = await _dialog(dialog_id)
     _writable(d)
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     b = await _body(request)
     dr = await ddb.draft(dialog_id, p["pid"], d["round"])
     if not dr or dr["id"] != b.get("id"):
@@ -373,7 +397,7 @@ async def link(dialog_id: int, request: Request, x_pass: str | None = Header(Non
     """Согласие на слияние: «да, эта карточка — моя позиция» или «нет, отдельно»."""
     d = await _dialog(dialog_id)
     _writable(d)
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     b = await _body(request)
     st = await ddb.current_statement(dialog_id, p["pid"])
     cid = b.get("card_id")
@@ -403,7 +427,7 @@ async def paraphrase(dialog_id: int, request: Request, x_pass: str | None = Head
     d = await _dialog(dialog_id)
     _writable(d)
     _need_ai()
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     b = await _body(request)
     c = await _queue_card(d, p["pid"], b.get("card_id"))
     text = _text(b, "text", 2000)
@@ -419,7 +443,7 @@ async def paraphrase(dialog_id: int, request: Request, x_pass: str | None = Head
 async def reply(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
     d = await _dialog(dialog_id)
     _writable(d)
-    p = await _me(d, x_pass)
+    p = await _author(d, x_pass)
     b = await _body(request)
     c = await _queue_card(d, p["pid"], b.get("card_id"))
     stance = b.get("stance")
@@ -438,7 +462,7 @@ async def voice_in(dialog_id: int, request: Request, x_pass: str | None = Header
     """Запись приходит в теле запроса и живёт только в памяти до расшифровки."""
     d = await _dialog(dialog_id)
     _writable(d)
-    await _me(d, x_pass)
+    await _author(d, x_pass)
     if not voice.available():
         raise HTTPException(503, "Голос на сервере выключен, напишите текстом.")
     audio = await request.body()
@@ -604,8 +628,8 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
         if await ddb._one("SELECT 1 FROM d_issued WHERE dialog_id=? AND user_hash=?", (d["id"], _user_hash(d["id"], uid))):
             await remind.add(d["id"], uid)      # вошёл ещё до того, как появилась сводка
         await send(chat_id, f"<b>{_esc(d['title'])}</b>\n\n{_esc(d['question'])}\n\n"
-                            "Обсуждение анонимное: вы получите пропуск, который сервер не может связать "
-                            "с вашим аккаунтом Telegram. " +
+                            "Мы стараемся сделать обсуждение максимально анонимным, но гарантировать этого не можем. "
+                            "Подробности и правила увидите при входе. " +
                             ("Сначала вы сами отвечаете на вопрос, потом открывается общий чат. "
                              "Другие видят ваши сообщения под случайным ником."
                              if d["mode"] == "chat" else

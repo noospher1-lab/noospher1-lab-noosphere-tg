@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=10">
+<link rel="stylesheet" href="/static/dialog.css?v=11">
 </head>
 <body>
 <header id="top">
@@ -19,17 +19,27 @@
   <h1 id="wTitle"></h1>
   <p class="question" id="wQuestion"></p>
   <p class="intro" id="wIntro"></p>
+  <h2>Правила</h2>
+  <ol class="rules">
+    <li><b>Говорите от себя.</b> Что думаете вы и почему.</li>
+    <li><b>Спорьте с идеей.</b> На человека не переходим.</li>
+    <li><b>Без оскорблений,</b> угроз и пожеланий смерти.</li>
+    <li><b>Приводите примеры.</b> Конкретный случай понятнее общих слов.</li>
+    <li><b>Вы решаете сами.</b> Любой вопрос можно пропустить, уйти можно в любой момент.</li>
+    <li><b>Не пишите личного.</b> Чат видят все, кто вошёл, и удалить сообщение нельзя. Никаких имён, адресов, телефонов, ни своих, ни чужих.</li>
+  </ol>
   <div class="note">
-    <strong>Как устроена анонимность</strong>
-    <p>Вы получаете пропуск через Telegram, но сервер подписывает его вслепую и не может связать с вашим аккаунтом. Дальше все ответы идут только с пропуском. Telegram видит, что вы открыли приложение, но не видит, что вы пишете.</p>
-    <p>Ответы обрабатывает ИИ: он помогает сформулировать мысль, но не знает, кто вы.</p>
-    <p>Не называйте себя, точные места и всё, по чему вас можно узнать.</p>
+    <strong>Про анонимность честно</strong>
+    <p>Мы стараемся сделать её максимальной, но гарантировать не можем.</p>
+    <p><b>Что сделано.</b> Вы пишете под случайным ником. Сервер не знает, какой ник у какого аккаунта Telegram. Адреса и телефоны бот старается остановить до отправки.</p>
+    <p><b>Что остаётся.</b> Сервер знает, что ваш аккаунт вошёл, и видит ваш IP-адрес. Тексты обрабатывает ИИ компании Anthropic. Пока идёт тест, наша команда читает и ваш разговор с ИИ. Знакомые могут узнать вас по манере письма.</p>
   </div>
   <label class="field" id="codeField" hidden>
     <span>Код приглашения</span>
     <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX">
   </label>
-  <button type="button" class="primary" id="getPass">Получить анонимный пропуск</button>
+  <button type="button" class="primary" id="getPass">Согласен с правилами, войти</button>
+  <button type="button" class="link" id="rulesNo">Не согласен</button>
   <button type="button" class="link" id="haveBackup">У меня есть резервный код</button>
   <div id="restoreBox" hidden>
     <label class="field"><span>Резервный код</span><textarea id="restoreCode" rows="3" spellcheck="false"></textarea></label>
@@ -205,6 +215,6 @@
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
 <script src="/static/chat.js?v=8"></script>
-<script src="/static/dialog.js?v=10"></script>
+<script src="/static/dialog.js?v=11"></script>
 </body>
 </html>

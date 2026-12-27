@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS d_participants (
     first_day  TEXT NOT NULL,
     PRIMARY KEY (dialog_id, pid)
 );
+-- кто принял правила: id пропуска и версия правил
+CREATE TABLE IF NOT EXISTS d_rules (
+    dialog_id  INTEGER NOT NULL,
+    pid        TEXT NOT NULL,
+    v          INTEGER NOT NULL,
+    PRIMARY KEY (dialog_id, pid, v)
+);
 -- разговор с фасилитатором: реплики по раундам
 CREATE TABLE IF NOT EXISTS d_turns (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

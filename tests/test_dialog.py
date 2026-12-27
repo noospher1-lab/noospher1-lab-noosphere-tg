@@ -58,6 +58,8 @@ def client(tmp_path, monkeypatch):
                          build_cards=build_cards, group_replies=group_replies).items():
         monkeypatch.setattr(facil, name, fn)
 
+    from app import config as cfg
+    monkeypatch.setattr(cfg, "RULES", False)      # правила проверяются отдельно, в test_rules.py
     sent = []
 
     class FakeBot:
