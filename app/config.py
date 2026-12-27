@@ -91,3 +91,6 @@ def dialog_secret() -> bytes:
     if explicit:
         return explicit.encode()
     return hmac.new(BOT_TOKEN.encode(), b"noo-dialog", hashlib.sha256).digest()
+
+# Во сколько по времени сервера напоминать тем, кто сам это включил
+REMIND_HOUR = int(_env("REMIND_HOUR", "19"))

@@ -34,7 +34,7 @@ from pathlib import Path
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from . import auth, blind, config, dialog_db as ddb, facil, voice
+from . import auth, blind, config, dialog_db as ddb, facil, voice, remind
 
 log = logging.getLogger("noo.dialog")
 router = APIRouter()
@@ -563,8 +563,8 @@ def _gen_code() -> str:
     return raw[:4] + "-" + raw[4:]
 
 
-def open_button(dialog_id: int) -> dict:
-    return {"inline_keyboard": [[{"text": "Ответить на вопрос",
+def open_button(dialog_id: int, label: str = "Ответить на вопрос") -> dict:
+    return {"inline_keyboard": [[{"text": label,
                                   "web_app": {"url": f"{config.PUBLIC_URL}/dialog?d={dialog_id}"}}]]}
 
 
@@ -608,8 +608,11 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
                              if d["mode"] == "chat" else
                              "Ответы видны другим только в опубликованной карте "
                              "раунда, под псевдонимом не подписываются.") +
-                            ("\n\nВход по кодам приглашения: код дал тот, кто вас позвал." if d["access"] == "invite" else ""),
+                            ("\n\nВход по кодам приглашения: код дал тот, кто вас позвал." if d["access"] == "invite" else "") +
+                            ("\n\nНапоминать раз в день, если есть новое: /remind" if d["mode"] == "chat" and d["status"] == "open" else ""),
                    markup=open_button(d["id"]), html=True)
+        return True
+    if await remind.handle(text, chat_id, send):
         return True
     if not text.startswith("/") or uid not in config.ADMIN_IDS:
         return False
