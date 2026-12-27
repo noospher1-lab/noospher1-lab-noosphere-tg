@@ -30,3 +30,26 @@ def test_hello_does_not_promise_anonymity(chat):
     assert "гарантировать этого не можем" in t and "правила" in t
     page = chat.get("/dialog").text
     assert "гарантировать не можем" in page and page.count("<li><b>") == 6
+
+
+def test_people_see_the_question_not_the_working_title(chat):
+    private(chat, "/new Рабочее имя | Кто решает?")
+    private(chat, "/access 2 open"); private(chat, "/open 2")
+    t = private(chat, "/start d2", uid=555)[0]["text"]
+    assert "Кто решает?" in t and "Рабочее имя" not in t
+    page = chat.get("/dialog").text
+    assert "публичных людей называть можно" in page and "wTitle" not in page + chat.get("/static/dialog.js").text
+
+
+def test_organizer_commands_are_closed_to_others(chat):
+    from app import main
+    sent = []
+
+    async def doc(*a, **k):
+        sent.append(a)
+    main.state["bot"].send_document = doc
+    say(chat, 0, "Хочу сам"); m = settled(chat)["msgs"][0]["id"]
+    for cmd in ("/report 1", "/export 1", f"/hide 1 {m}", "/finish 1", "/new А | Б", "/invites 1 5", "/dialogs", "/dhelp"):
+        private(chat, cmd, uid=555)
+    assert not sent and get(chat)["msgs"][0]["text"] == "Хочу сам" and not get(chat)["closed"]
+    assert chat.get("/api/d/2/info").status_code == 404

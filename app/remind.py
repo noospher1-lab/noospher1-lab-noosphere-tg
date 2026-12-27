@@ -92,7 +92,7 @@ async def run_once(bot, button, now: float | None = None) -> int:
         for r in await ddb._all("SELECT chat_id FROM d_remind WHERE dialog_id=? AND chat_id NOT IN (SELECT chat_id FROM d_remind_off)", (d["id"],)):
             try:
                 await bot.call("sendMessage", chat_id=r["chat_id"], reply_markup=button(d["id"], "Открыть обсуждение"),
-                               text=f"«{d['title']}»\n{news}\n\nВозможно, кто-то ждёт и вашего ответа: это видно внутри.\n\nНе присылать: /stop")
+                               text=f"«{d['question']}»\n{news}\n\nВозможно, кто-то ждёт и вашего ответа: это видно внутри.\n\nНе присылать: /stop")
                 sent += 1
             except TgError as e:
                 if e.code == 403:       # бота заблокировали

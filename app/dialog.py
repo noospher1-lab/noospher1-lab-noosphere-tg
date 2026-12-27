@@ -642,7 +642,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
             return True
         if await ddb._one("SELECT 1 FROM d_issued WHERE dialog_id=? AND user_hash=?", (d["id"], _user_hash(d["id"], uid))):
             await remind.add(d["id"], uid)      # вошёл ещё до того, как появилась сводка
-        await send(chat_id, f"<b>{_esc(d['title'])}</b>\n\n{_esc(d['question'])}\n\n"
+        await send(chat_id, f"<b>{_esc(d['question'])}</b>\n\n"
                             "Мы стараемся сделать обсуждение максимально анонимным, но гарантировать этого не можем. "
                             "Подробности и правила увидите при входе. " +
                             ("Сначала вы сами отвечаете на вопрос, потом открывается общий чат. "

@@ -95,6 +95,7 @@ async def setup_bot(bot):
                 {"command": "dialogs", "description": "Обсуждения с фасилитатором"},
                 {"command": "new", "description": "Новое: /new Заголовок | Вопрос | Вводный текст"},
                 {"command": "round", "description": "Закрыть раунд: /round N"},
+                {"command": "report", "description": "Отчёт о тесте: /report N"},
                 {"command": "dhelp", "description": "Все команды обсуждений"},
                 {"command": "start", "description": "Начать обсуждение"},
                 {"command": "remind", "description": "Присылать сводку раз в день"},

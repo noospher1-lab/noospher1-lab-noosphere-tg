@@ -292,7 +292,6 @@ function back() {
 
 function renderWelcome() {
   const i = S.info;
-  $("wTitle").textContent = i.title;
   $("wQuestion").textContent = i.question;
   $("wIntro").textContent = i.intro || "";
   $("wIntro").hidden = !i.intro;
@@ -746,7 +745,7 @@ async function main() {
     document.body.replaceChildren(el("p", { class: "screen" }, e.message || "Нет связи с сервером."));
     return;
   }
-  document.title = S.info.title;
+  document.title = S.info.question;
   wire();
   S.passKey = await findPassKey();
   S.pass = store.get(S.passKey);
