@@ -34,7 +34,7 @@ from pathlib import Path
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from . import auth, blind, config, dialog_db as ddb, facil, voice, remind
+from . import auth, blind, config, dialog_db as ddb, facil, journal, voice, remind
 
 log = logging.getLogger("noo.dialog")
 router = APIRouter()
@@ -100,7 +100,7 @@ async def _me(d: dict, x_pass: str | None) -> dict:
     return p
 
 
-RULES_V = 1        # изменились правила — поднять число, и их покажут всем заново
+RULES_V = 2        # изменились правила — поднять число, и их покажут всем заново
 
 
 async def _agreed(d: dict, pid: str) -> bool:
@@ -267,6 +267,17 @@ async def rules(dialog_id: int, x_pass: str | None = Header(None)):
     return {"ok": True}
 
 
+@router.post("/api/d/{dialog_id}/log")
+async def client_log(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """Шаги и сбои с телефона для журнала теста. Текстов здесь нет. До согласия с правилами — без ника."""
+    d = await _dialog(dialog_id)
+    b = await _body(request)
+    pid = (await _me(d, x_pass))["pid"] if x_pass else ""
+    if pid and not await _agreed(d, pid):
+        return {"ok": False}
+    return {"ok": await journal.from_client(dialog_id, pid, b)}
+
+
 @router.get("/api/d/{dialog_id}/me")
 async def me(dialog_id: int, x_pass: str | None = Header(None)):
     d = await _dialog(dialog_id)
@@ -336,6 +347,7 @@ async def say(dialog_id: int, request: Request, x_pass: str | None = Header(None
     if d["mode"] == "chat":
         from . import chat
         d = dict(d, before_chat=not await chat.has_posted(dialog_id, pid))
+    journal.FOR.set((dialog_id, (pid,)))
     out = await _ai(facil.facilitate(d, history, st["theses"] if st else None))
     await ddb.add_turn(dialog_id, pid, rnd, "facilitator", out["reply"])
     return out
@@ -354,6 +366,7 @@ async def summary(dialog_id: int, request: Request, x_pass: str | None = Header(
     if not any(t["role"] == "user" for t in history):
         raise HTTPException(400, "Сначала расскажите, что вы думаете.")
     prev = await ddb.draft(dialog_id, pid, rnd)
+    journal.FOR.set((dialog_id, (pid,)))
     theses = await _ai(facil.summarize(d, history, correction, prev["theses"] if prev and correction else None))
     sid = await ddb.save_draft(dialog_id, pid, rnd, theses)
     return {"id": sid, "theses": theses}
@@ -379,7 +392,7 @@ async def confirm(dialog_id: int, request: Request, x_pass: str | None = Header(
         dr = await ddb.draft(dialog_id, p["pid"], d["round"])
     if d["mode"] == "chat":      # позиция уйдёт в общий чат, правила те же, что у сообщения
         from . import chat
-        held = await chat.check("\n".join(dr["theses"]))
+        held = await chat.check(dialog_id, p["pid"], "\n".join(dr["theses"]))
         if held and held["kind"] == "privacy":
             raise HTTPException(422, f"По этому тексту вас или другого могут узнать: {held['why'] or 'личные данные'}. "
                                      "Нажмите «Исправить вручную» и уберите это.")
@@ -495,6 +508,7 @@ async def close_round(dialog_id: int, final: bool = False) -> dict:
     if d["status"] == "closed":
         raise RuntimeError("обсуждение уже завершено")
     _closing.add(dialog_id)
+    journal.FOR.set((dialog_id, ()))
     try:
         rnd = d["round"]
         cards = await ddb.cards(dialog_id)
@@ -604,6 +618,7 @@ ADMIN_HELP = """Команды организатора:
 /round N — закрыть раунд: собрать карточки, опубликовать карту, открыть следующий
 /finish N — закрыть последний раунд и завершить обсуждение
 /dialogs — список обсуждений
+/report N — отчёт о тесте: где отваливались, где ошибся ИИ, сбои, сообщения и деньги по людям
 /export N — все разговоры и ответы файлом (только на время теста)
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
@@ -646,7 +661,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "dhelp", "voicetest"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "dhelp", "voicetest"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -743,6 +758,13 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
         elif cmd in ("round", "finish"):
             await send(chat_id, f"Закрываю раунд {d['round']} обсуждения {d['id']}. Это займёт до пары минут.")
             asyncio.create_task(_close_and_report(d["id"], cmd == "finish", chat_id, send))
+        elif cmd == "report":
+            from . import report
+            page = (await report.build(d)).encode()
+            if hasattr(bot, "send_document"):
+                await bot.send_document(chat_id, f"report-{d['id']}.html", page, caption="Отчёт о тесте. Откройте файл в браузере. Только для команды.", mime="text/html")
+            else:
+                await send(chat_id, "Выгрузка файлом недоступна.")
         elif cmd == "export":
             from . import chat
             data = json.dumps(dict(await ddb.export(d["id"]), chat=await chat.export(d["id"])), ensure_ascii=False, indent=1).encode()

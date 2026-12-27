@@ -25,7 +25,7 @@ import time
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from . import cards, config, dialog, dialog_db as ddb, facil, stance
+from . import cards, config, dialog, dialog_db as ddb, facil, journal, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -87,6 +87,7 @@ async def init():
     await c.commit()
     await stance.init()
     await cards.init()
+    await journal.init()
 
 
 def _version(did: int) -> int:
@@ -284,13 +285,17 @@ async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai:
     return mid
 
 
-async def check(text: str) -> dict | None:
+async def check(did: int, pid: str, text: str) -> dict | None:
     """Проверка перед публикацией. Без ответа не пропускаем: отправленное уже не удалить."""
     if not facil.enabled():
         return None
+    journal.FOR.set((did, (pid,)))
     for _ in range(2):
         try:
-            return await asyncio.wait_for(facil.check_message(text), config.CHAT_CHECK_TIMEOUT)
+            held = await asyncio.wait_for(facil.check_message(text), config.CHAT_CHECK_TIMEOUT)
+            if held:
+                await journal.event(did, pid, "hold", what=held["kind"])      # только вид: в тексте как раз личное
+            return held
         except Exception as e:
             log.warning("проверка перед отправкой не ответила: %s", type(e).__name__)
     raise HTTPException(503, "Проверка на личные данные сейчас не отвечает. Сообщение не отправлено, "
@@ -322,7 +327,7 @@ async def send(dialog_id: int, request: Request, x_pass: str | None = Header(Non
             raise HTTPException(400, "Этих слов нет в исходном сообщении. Выделите кусок ещё раз.")
     card = await cards.one(dialog_id, p["pid"], b.get("card")) if parent is not None else None
     await _limit(dialog_id, p["pid"])
-    held = await check(text)
+    held = await check(dialog_id, p["pid"], text)
     if held and (held["kind"] == "privacy" or b.get("force") is not True):     # личные данные не проходят и с force
         return {"held": held}
     if parent is not None:
@@ -372,6 +377,11 @@ async def detach(dialog_id: int, request: Request, x_pass: str | None = Header(N
     m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=?", (mid, dialog_id)) if isinstance(mid, int) else None
     if not m or m["pid"] != p["pid"]:
         raise HTTPException(403, "Снять с карты можно только своё сообщение.")
+    was = await ddb._all("SELECT e.id, e.type, e.side, e.text FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id "
+                         "WHERE l.msg_id=? ORDER BY l.rowid", (mid,))
+    was = [e for e in was if not isinstance(el, int) or e["id"] == el]
+    if was:       # что именно ИИ понял не так
+        await journal.event(dialog_id, p["pid"], "wrong", msg=mid, els=was)
     if isinstance(el, int):
         await ddb._run("DELETE FROM d_chat_links WHERE msg_id=? AND el_id=?", (mid, el))
     if isinstance(el, int) and await ddb._one("SELECT 1 FROM d_chat_links WHERE msg_id=? LIMIT 1", (mid,)):
@@ -408,14 +418,15 @@ async def shift(dialog_id: int, request: Request, x_pass: str | None = Header(No
 
 @router.post("/api/d/{dialog_id}/chat/why")
 async def why(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
-    """Почему передумал. Ответ необязателен; на карту причина идёт, только если public."""
+    """Почему передумал. Ответ необязателен, а написанное видно на карте без ника. Молча в базу ничего не кладём."""
     b, s = await _my_shift(dialog_id, request, x_pass)
     if s["status"] != "yes" or s["done"]:
         raise HTTPException(409, "На этот вопрос вы уже ответили.")
     reason = dialog._text(b, "reason", 300, required=False)
-    public = b.get("public") is True and bool(reason)
-    if public:
-        held = await check(reason)
+    if b.get("public") is False:      # старая страница с кнопкой «Не показывать»
+        reason = ""
+    if reason:
+        held = await check(dialog_id, s["pid"], reason)
         if held:
             return {"held": held}
     el = b.get("convinced")
@@ -423,7 +434,7 @@ async def why(dialog_id: int, request: Request, x_pass: str | None = Header(None
             "SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND type='argument' AND active=1", (el, dialog_id))):
         el = None
     await ddb._run("UPDATE d_chat_shift SET reason=?, public=?, convinced=COALESCE(?, convinced), done=1 WHERE id=?",
-                   (reason, int(public), el, s["id"]))
+                   (reason, int(bool(reason)), el, s["id"]))
     bump(dialog_id)
     return {"ok": True}
 
@@ -453,7 +464,7 @@ async def export(did: int) -> dict:
             "cards": await ddb._all("SELECT p.nick, c.kind, c.el_id, c.msg_id, c.at_msg, c.status FROM d_chat_cards c "
                                     "JOIN d_participants p ON p.dialog_id=c.dialog_id AND p.pid=c.pid "
                                     "WHERE c.dialog_id=? ORDER BY c.id", (did,)),
-            "map": await build_map(did)}
+            "map": await build_map(did), "journal": await journal.export(did)}
 
 
 # --- раскладка по карте ----------------------------------------------------------------
@@ -487,6 +498,7 @@ async def map_pass(did: int) -> bool:
     new = await ddb._all("SELECT * FROM d_chat WHERE dialog_id=? AND state='pending' ORDER BY id LIMIT ?", (did, BATCH))
     if not new:
         return False
+    journal.FOR.set((did, tuple(m["pid"] for m in new)))
     d = await ddb.get_dialog(did)
     els = {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,))}
     alias: dict[str, str] = {}

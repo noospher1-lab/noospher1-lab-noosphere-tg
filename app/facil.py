@@ -9,12 +9,14 @@
 - Сервер принимает от модели только id из переданного списка и проверяет форму ответа.
 """
 
+import asyncio
 import json
 import random
 import logging
 import re
+import time
 
-from . import config
+from . import config, journal
 
 log = logging.getLogger("noo.facil")
 
@@ -48,21 +50,33 @@ def _system(text: str) -> list[dict]:
     return out + [{"type": "text", "text": mark + tail}] if mark else out
 
 
-async def _ask(system: str, messages: list[dict], max_tokens: int, model: str | None = None) -> dict:
+async def _call(what: str, **kw) -> dict:
+    """Один вызов модели. Расход, время и сбой попадают в журнал теста."""
+    t0, resp = time.monotonic(), None
+    try:
+        resp = await _get_client().messages.create(**kw)
+        out = _parse_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
+    except BaseException as e:      # отмена по времени — тоже сбой
+        err = "не успел ответить" if isinstance(e, asyncio.CancelledError) else \
+            f"нечитаемый ответ ({getattr(resp, 'stop_reason', '')})" if resp else \
+            f"{type(e).__name__} {getattr(e, 'status_code', '')}".strip()
+        await journal.ai(what, kw["model"], t0, getattr(resp, "usage", None), err)
+        raise
+    await journal.ai(what, kw["model"], t0, getattr(resp, "usage", None))
+    return out
+
+
+async def _ask(system: str, messages: list[dict], max_tokens: int, model: str | None = None, what: str = "other") -> dict:
     """max_tokens — длина самого ответа; запас на размышление добавляется сверху.
     Оборванный или нечитаемый ответ запрашивается ещё один раз."""
     last: Exception | None = None
     for attempt in range(2):
-        resp = await _get_client().messages.create(
-            model=model or config.MODEL_FACIL, max_tokens=max_tokens + config.FACIL_THINK_RESERVE,
-            system=_system(system), messages=messages)
-        text = "".join(b.text for b in resp.content if getattr(b, "type", "") == "text")
         try:
-            return _parse_json(text)
+            return await _call(what, model=model or config.MODEL_FACIL, max_tokens=max_tokens + config.FACIL_THINK_RESERVE,
+                               system=_system(system), messages=messages)
         except ValueError as e:  # JSONDecodeError — тоже ValueError
             last = e
-            log.warning("нечитаемый ответ ИИ (попытка %s, stop_reason=%s)", attempt + 1,
-                        getattr(resp, "stop_reason", None))
+            log.warning("нечитаемый ответ ИИ (попытка %s)", attempt + 1)
     raise last
 
 
@@ -193,7 +207,7 @@ async def facilitate(dialog: dict, history: list[dict], previous: list[str] | No
     payload = {"question": dialog["question"], "context": dialog.get("intro") or "",
                "previous": previous or None, "conversation": history[-40:]}
     before_chat = bool(dialog.get("before_chat"))
-    data = await _ask(before_chat_prompt() if before_chat else SYSTEM_FACILITATE, _data(payload), 1500 if before_chat else 800)
+    data = await _ask(before_chat_prompt() if before_chat else SYSTEM_FACILITATE, _data(payload), 1500 if before_chat else 800, what="talk")
     reply = _s(data.get("reply"), 2000 if before_chat else 1200)
     if not reply:
         raise ValueError("пустая реплика")
@@ -204,7 +218,7 @@ async def summarize(dialog: dict, history: list[dict], correction: str | None = 
                     prev: list[str] | None = None) -> list[str]:
     payload = {"question": dialog["question"], "conversation": history[-60:],
                "previous_draft": prev, "correction": correction}
-    data = await _ask(SYSTEM_SUMMARIZE, _data(payload), 1200)
+    data = await _ask(SYSTEM_SUMMARIZE, _data(payload), 1200, what="summary")
     theses = _strs(data.get("theses"), 5, 220)
     if not theses:
         raise ValueError("пустая позиция")
@@ -325,9 +339,7 @@ merge — только если два элемента карты одного 
 
 async def check_message(text: str) -> dict | None:
     """None — можно отправлять. Иначе {kind, why, fix}."""
-    resp = await _get_client().messages.create(model=config.MODEL_FAST, max_tokens=1200, system=SYSTEM_CHECK,
-                                               messages=_data({"message": text}))
-    data = _parse_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
+    data = await _call("check", model=config.MODEL_FAST, max_tokens=1200, system=SYSTEM_CHECK, messages=_data({"message": text}))
     if data.get("hold") not in ("privacy", "insult"):
         return None
     fix = _s(data.get("fix"), 1500)
@@ -335,4 +347,4 @@ async def check_message(text: str) -> dict | None:
 
 
 async def place_messages(payload: dict) -> dict:
-    return await _ask(SYSTEM_PLACE, _data(payload), 4000, model=config.MODEL_CHAT_MAP)
+    return await _ask(SYSTEM_PLACE, _data(payload), 4000, model=config.MODEL_CHAT_MAP, what="place")

@@ -19,7 +19,7 @@ def test_nothing_is_accepted_before_rules(chat, monkeypatch):
     assert chat.post("/api/d/1/rules", headers=H(chat.p[0])).status_code == 200
     assert me(chat)["rules"] is True and me(chat, 1)["rules"] is False
     assert "id" in say(chat, 0, "Хочу сам").json(); settled(chat)
-    monkeypatch.setattr(dialog, "RULES_V", 2)                   # правила изменились — спросить заново
+    monkeypatch.setattr(dialog, "RULES_V", dialog.RULES_V + 1)                   # правила изменились — спросить заново
     assert me(chat)["rules"] is False
     private(chat, "/finish 1")
     assert me(chat)["rules"] is True                            # завершённое обсуждение можно просто читать

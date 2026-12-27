@@ -23,7 +23,7 @@ const Talk = (() => {
     if (my !== T.loop) return;
     S.gate = !!r.gate;
     if (r.gate) { gate(r.answered); return; }
-    show("talk");
+    show("talk"); track("chat");
     $("talkInput").dispatchEvent(new Event("input"));     // высота поля считается, только когда оно видно
     $("talkQuestion").textContent = S.info.question;
     reset(r);
@@ -35,7 +35,7 @@ const Talk = (() => {
     if (S.history.some(t => t.role === "user")) { resume(); return; }     // уже ответил, разговор не закончен
     $("firstQuestion").textContent = S.info.question;
     $("firstCount").textContent = answered ? `Уже ответили: ${people(answered)}` : "Вы отвечаете первым.";
-    show("first");
+    show("first"); track("first");
     $("firstInput").dispatchEvent(new Event("input"));
   }
 
@@ -234,7 +234,7 @@ const Talk = (() => {
     box.querySelectorAll("button").forEach(b => { b.disabled = true; });
     try {
       const r = await api(path, { method: "POST", body });
-      if (r.held) { toast(`На карту так нельзя: ${r.held.why || "личные данные или оскорбление"}. Поправьте или оставьте при себе.`, 6000); return false; }
+      if (r.held) { toast(`На карту так нельзя: ${r.held.why || "личные данные или оскорбление"}. Поправьте или нажмите «Пропустить».`, 6000); return false; }
       haptic("success");
       if (document.activeElement && box.contains(document.activeElement)) document.activeElement.blur();
       return true;
@@ -269,13 +269,13 @@ const Talk = (() => {
       };
       return b;
     });
-    const go = shown => answerAsk("/chat/why", { id: a.id, reason: t.value.trim(), public: shown, convinced: pick }, box);
+    const go = reason => answerAsk("/chat/why", { id: a.id, reason, convinced: pick }, box);
     box.append(...[el("b", null, `Вы теперь здесь: «${a.to}». Что изменило ваше мнение?`),
       args.length ? el("p", null, "Чей-то довод?") : null, ...pills, t,
       el("div", { class: "acts" },
-        el("button", { class: "primary", type: "button", onclick: () => (t.value.trim() ? go(true) : pick ? go(false) : t.focus()) }, "Показать на карте"),
-        el("button", { class: "secondary", type: "button", onclick: () => go(false) }, "Не показывать")),
-      el("p", { class: "only" }, "На карте причина стоит без ника. Довод, который вас убедил, получит +1.")].filter(Boolean));
+        el("button", { class: "primary", type: "button", onclick: () => (t.value.trim() || pick ? go(t.value.trim()) : t.focus()) }, "Показать на карте"),
+        el("button", { class: "secondary", type: "button", onclick: () => { pick = null; go(""); } }, "Пропустить")),
+      el("p", { class: "only" }, "Причина будет видна всем на карте, без ника. Довод, который вас убедил, получит +1.")].filter(Boolean));
     autosize(t);
     return box;
   }
@@ -325,7 +325,7 @@ const Talk = (() => {
 
   /** Сами приносим по одному, но всё остальное человек может взять сам. */
   async function openWaits() {
-    show("waits"); drawWaits();
+    show("waits"); drawWaits(); track("waits");
     const box = $("waitsMore"); box.replaceChildren();
     if (T.closed) return;
     try {
@@ -389,7 +389,7 @@ const Talk = (() => {
     if (x.text.length > 300) { toast("Выделите покороче: до 300 знаков."); return; }
     clearTimeout(watchSelection.t);
     $("talkPart").hidden = true; T.part = null;
-    getSelection().removeAllRanges();
+    getSelection().removeAllRanges(); track("part");
     setReply(x.m, x.text);
   }
 
@@ -425,10 +425,11 @@ const Talk = (() => {
       h.fix ? el("p", { class: "fix" }, h.fix) : null,
       el("div", { class: "acts" },
         h.fix ? el("button", { class: "primary", type: "button", onclick: () => {
-          input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
+          track("hold_fix"); input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
         } }, "Отправить так") : null,
-        el("button", { class: "secondary", type: "button", onclick: () => { box.hidden = true; input.focus(); } }, "Поправлю сам"),
-        h.kind === "privacy" ? null : el("button", { class: "secondary", type: "button", onclick: () => again(true) }, "Оставить как есть"))].filter(Boolean));
+        el("button", { class: "secondary", type: "button", onclick: () => { track("hold_self"); box.hidden = true; input.focus(); } }, "Поправлю сам"),
+        h.kind === "privacy" ? null : el("button", { class: "secondary", type: "button", onclick: () => { track("hold_force"); again(true); } }, "Оставить как есть")),
+      el("button", { class: "link small", type: "button", onclick: e => { track("hold_wrong"); e.target.replaceWith(el("span", { class: "only" }, "Отметили. Сам текст команда не видит.")); } }, "Бот ошибся, здесь этого нет")].filter(Boolean));
     box.hidden = false;
   }
 
@@ -458,7 +459,7 @@ const Talk = (() => {
   }
 
   function openMap(focus) {
-    show("talkmap"); drawMap();
+    show("talkmap"); drawMap(); track("map");
     const n = focus && $("talkmapBody").querySelector(`[data-el="${focus}"]`);
     if (n) { n.scrollIntoView({ block: "center" }); n.classList.add("hot"); setTimeout(() => n.classList.remove("hot"), 1800); }
   }

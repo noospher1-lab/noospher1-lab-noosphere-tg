@@ -69,12 +69,49 @@ async function api(path, { method = "GET", body, headers = {}, raw } = {}) {
   else if (body !== undefined) { payload = JSON.stringify(body); h["Content-Type"] = "application/json"; }
   let r;
   try { r = await fetch(`/api/d/${S.id}${path}`, { method, headers: h, body: payload }); }
-  catch (e) { throw new ApiError("Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.", 0); }
+  catch (e) { oops(path, "нет связи"); throw new ApiError("Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.", 0); }
   let data = null;
   try { data = await r.json(); } catch (e) {}
+  if (r.status >= 500) oops(path, `сервер ответил ${r.status}`);
   if (!r.ok) throw new ApiError((data && data.detail) || `Ошибка сервера (${r.status})`, r.status);
   return data;
 }
+
+// --- журнал теста: шаги и сбои, без текстов ------------------------------------------
+
+const Log = { queue: [], seen: {}, busy: false };
+
+function track(kind, extra) {
+  if (S.id === null) return;
+  Log.queue.push([Object.assign({ kind }, extra), S.pass]);
+  Log.queue = Log.queue.slice(-30);
+  flushLog();
+}
+
+/** Не ушло без связи — уйдёт со следующим событием. */
+async function flushLog() {
+  if (Log.busy) return;
+  Log.busy = true;
+  try {
+    while (Log.queue.length) {
+      const [body, pass] = Log.queue[0];
+      await fetch(`/api/d/${S.id}/log`, { method: "POST", keepalive: true, body: JSON.stringify(body),
+        headers: Object.assign({ "Content-Type": "application/json" }, pass ? { "X-Pass": pass } : {}) });
+      Log.queue.shift();
+    }
+  } catch (e) {} finally { Log.busy = false; }
+}
+
+/** Один и тот же сбой — не чаще раза в минуту. */
+function oops(where, what) {
+  where = String(where).split("?")[0]; what = String(what).slice(0, 200);
+  const key = where + what, now = Date.now();
+  if (now - (Log.seen[key] || 0) < 60000) return;
+  Log.seen[key] = now;
+  track("error", { where, what, app: tg ? `${tg.platform || ""} ${tg.version || ""}`.trim() : "браузер" });
+}
+addEventListener("error", e => { if (e.message) oops(`${String(e.filename || "").split("/").pop()}:${e.lineno || 0}`, e.message); });
+addEventListener("unhandledrejection", e => { if (!(e.reason instanceof ApiError)) oops("страница", (e.reason && e.reason.message) || "неизвестно"); });
 
 // --- слепая подпись (пара к app/blind.py) ------------------------------------------
 
@@ -269,6 +306,7 @@ function renderWelcome() {
   if (inside) { $("getPass").disabled = false; $("getPass").textContent = "Согласен с правилами, дальше"; }
   $("haveBackup").hidden = inside; if (inside) $("codeField").hidden = $("restoreBox").hidden = true;
   show("welcome");
+  if (!inside) track("welcome");
 }
 
 async function getPass() {
@@ -321,6 +359,7 @@ async function enter() {
     if (S.me.rules === false && S.agreed) { await api("/rules", { method: "POST", body: {} }); S.me.rules = true; }
   } finally { busy(""); }
   if (S.me.rules === false) { renderWelcome(); return; }
+  track("open");
   renderHome();
   if (S.info.mode === "chat") Talk.open();
 }
@@ -646,7 +685,7 @@ function dialogId() {
 
 function wire() {
   $("getPass").onclick = getPass;
-  $("rulesNo").onclick = () => { toast("Без согласия с правилами участвовать нельзя. Можно просто закрыть окно.", 5000); };
+  $("rulesNo").onclick = () => { if (!S.pass) track("no"); toast("Без согласия с правилами участвовать нельзя. Можно просто закрыть окно.", 5000); };
   $("haveBackup").onclick = () => { $("restoreBox").hidden = !$("restoreBox").hidden; };
   $("restoreBtn").onclick = restore;
   $("copyBackup").onclick = async () => {

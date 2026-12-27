@@ -297,7 +297,7 @@ def test_prompt_choice(monkeypatch):
     from app import facil
     got = []
 
-    async def ask(system, messages, max_tokens, model=None):
+    async def ask(system, messages, max_tokens, model=None, what=""):
         got.append(system)
         return {"reply": "ок", "ready": True}
     monkeypatch.setattr(facil, "_ask", ask)
@@ -362,7 +362,7 @@ def test_change_of_mind_needs_consent(chat):
     # причина и довод, который убедил
     arg = pos["Нет"]["for"][0]["id"]
     assert ask_of(s)["stage"] == "why"
-    r = chat.post("/api/d/1/chat/why", json={"id": a["id"], "reason": "правда некогда", "public": True, "convinced": arg}, headers=H(chat.p[0]))
+    r = chat.post("/api/d/1/chat/why", json={"id": a["id"], "reason": "правда некогда", "convinced": arg}, headers=H(chat.p[0]))
     assert r.status_code == 200
     s = settled(chat, 1)
     no = {p["text"]: p for p in s["map"]["positions"]}["Нет"]
@@ -379,12 +379,14 @@ def test_change_of_mind_needs_consent(chat):
     assert {p["text"]: p for p in s["map"]["positions"]}["Да"]["for"][0]["people"] == 1
 
 
-def test_private_reason_stays_private(chat):
+def test_old_page_private_reason_is_not_stored(chat):
     chat.box["place"] = by_text
     say(chat, 0, "да"); settled(chat); say(chat, 0, "нет")
     a = ask_of(settled(chat, 0)); shift(chat, 0, a["id"], True)
     chat.post("/api/d/1/chat/why", json={"id": a["id"], "reason": "личное", "public": False}, headers=H(chat.p[0]))
     assert "личное" not in str(settled(chat, 0)["map"]) and ask_of(settled(chat, 0)) is None
+    from app import dialog_db as ddb
+    assert "личное" not in str(chat.portal.call(ddb._all, "SELECT * FROM d_chat_shift"))
 
 
 def test_refusal_keeps_position_and_makes_argument(chat):
