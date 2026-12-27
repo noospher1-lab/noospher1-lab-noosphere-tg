@@ -70,6 +70,7 @@ DIALOG_CHECKS_PER_ROUND = int(_env("DIALOG_CHECKS_PER_ROUND", "60"))
 # Сколько модель размышляет перед ответом: low | medium | high. Главный рычаг скорости и цены.
 EFFORT_TALK = _env("EFFORT_TALK", "low")                  # разговор до чата: человек ждёт ответа на экране
 EFFORT_MAP = _env("EFFORT_MAP", "medium")                 # раскладка идёт в фоне, здесь важнее точность; сравнить: /speed N
+FLAG_TIMEOUT = float(_env("FLAG_TIMEOUT", "40"))              # перепроверка сообщения по жалобе
 MODEL_CHAT_MAP = _env("MODEL_CHAT_MAP", MODEL_FACIL)      # раскладывает сообщения по карте
 RULES = _env("RULES", "1") == "1"                         # писать можно, только приняв правила
 CHAT_FIRST = _env("CHAT_FIRST", "1") == "1"               # чат открывается после своего ответа

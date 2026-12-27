@@ -47,6 +47,12 @@ async def _tell(text: str) -> bool:
     return ok
 
 
+def tell(text: str):
+    """Письмо организаторам по делу обсуждения."""
+    if _send:
+        _later(_tell(text))
+
+
 def _later(coro):
     """Участник не должен ждать, пока письмо организатору уйдёт."""
     t = asyncio.create_task(coro)

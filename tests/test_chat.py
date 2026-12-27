@@ -20,7 +20,8 @@ def chat(client, monkeypatch):  # noqa: F811
         box["calls"].append(payload)
         return box["place"](payload)
 
-    async def check(text):
+    async def check(text, **kw):
+        box["asked"] = kw
         if isinstance(box["hold"], Exception):
             raise box["hold"]
         return box["hold"]

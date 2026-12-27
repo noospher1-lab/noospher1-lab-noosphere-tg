@@ -10,6 +10,8 @@
 - «Нет» — сообщение остаётся доводом, позиция прежняя.
 """
 
+import time
+
 from . import dialog_db as ddb
 
 SCHEMA = """
@@ -31,14 +33,20 @@ CREATE TABLE IF NOT EXISTS d_chat_shift (
     reason     TEXT NOT NULL DEFAULT '',
     public     INTEGER NOT NULL DEFAULT 0,
     convinced  INTEGER,                       -- довод, который переубедил
+    hour       INTEGER NOT NULL DEFAULT 0,    -- когда сменил позицию; 0 — до того, как стали записывать
     done       INTEGER NOT NULL DEFAULT 0     -- на вопрос «почему» ответил или пропустил; 2 — определился сам, не спрашивали
 );
 CREATE INDEX IF NOT EXISTS d_chat_shift_d ON d_chat_shift (dialog_id, pid);
 """
 
 
+def _hour() -> int:
+    return int(time.time()) // 3600
+
+
 async def init():
     await ddb._c().executescript(SCHEMA)
+    await ddb.add_column("d_chat_shift", "hour", "INTEGER NOT NULL DEFAULT 0")
     await ddb._c().commit()
     # Обсуждения, начатые до этой версии: пройти сообщения по порядку, как будто они пришли сейчас.
     for m in await ddb._all("SELECT DISTINCT m.id, m.dialog_id, m.pid FROM d_chat m JOIN d_chat_links l ON l.msg_id=m.id "
@@ -76,8 +84,8 @@ async def take(did: int, pid: str, mid: int):
     if st["el_id"] in ps:
         return
     if await undecided(st["el_id"]):
-        await ddb._run("INSERT INTO d_chat_shift (dialog_id, pid, msg_id, from_el, to_el, status, done) VALUES (?,?,?,?,?,'yes',2)",
-                       (did, pid, mid, st["el_id"], ps[0]))
+        await ddb._run("INSERT INTO d_chat_shift (dialog_id, pid, msg_id, from_el, to_el, status, done, hour) VALUES (?,?,?,?,?,'yes',2,?)",
+                       (did, pid, mid, st["el_id"], ps[0], _hour()))
         await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (ps[0], did, pid))
         return
     ask = await ddb._one("SELECT * FROM d_chat_shift WHERE dialog_id=? AND pid=? AND status='ask'", (did, pid))
@@ -95,7 +103,7 @@ async def mine(did: int, pid: str, sid) -> dict | None:
 
 
 async def accept(s: dict):
-    await ddb._run("UPDATE d_chat_shift SET status='yes' WHERE id=?", (s["id"],))
+    await ddb._run("UPDATE d_chat_shift SET status='yes', hour=? WHERE id=?", (_hour(), s["id"]))
     await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (s["to_el"], s["dialog_id"], s["pid"]))
 
 
@@ -104,8 +112,8 @@ async def move(did: int, pid: str, to: int, convinced: int):
     st = await of(did, pid)
     last = await ddb._one("SELECT MAX(id) AS id FROM d_chat WHERE dialog_id=? AND pid=? AND state<>'hidden'", (did, pid))
     await ddb._run("UPDATE d_chat_shift SET status='stale' WHERE dialog_id=? AND pid=? AND status='ask'", (did, pid))
-    await ddb._run("INSERT INTO d_chat_shift (dialog_id, pid, msg_id, from_el, to_el, status, convinced) VALUES (?,?,?,?,?,'yes',?)",
-                   (did, pid, last["id"], st["el_id"], to, convinced))
+    await ddb._run("INSERT INTO d_chat_shift (dialog_id, pid, msg_id, from_el, to_el, status, convinced, hour) VALUES (?,?,?,?,?,'yes',?,?)",
+                   (did, pid, last["id"], st["el_id"], to, convinced, _hour()))
     await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (to, did, pid))
 
 
@@ -186,4 +194,4 @@ async def summary(did: int) -> dict:
         if s["public"] and s["reason"]:
             reasons.setdefault(s["to_el"], []).append({"from": s["from_el"], "text": s["reason"]})
     return {"now": now, "moves": moves, "shifts": shifts, "reasons": reasons,
-            "convinced": {k: len(v) for k, v in convinced.items()}}
+            "won": convinced}

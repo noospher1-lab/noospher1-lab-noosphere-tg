@@ -9,17 +9,19 @@
 Полный ответ (v не задан): msgs, states, map, cards.
 Изменения (v — последняя увиденная версия, d=1), "delta": true:
   msgs    новые сообщения
+  again   прежние, которые вернули после скрытия, и ответы на них: их слова у телефона уже стёрты
   states  {номер: {s, els}} — только изменившиеся
-  mine    {номер: {ask, off}} — всё личное целиком, оно маленькое
+  mine    {номер: {ask, off, gave}} — всё личное целиком, оно маленькое
   map     {people, moved, order: {positions, proposals, questions}, set: {id: мысль}}; чего нет в order — убрано
   cards   личные карточки целиком
+  places  ответы организатора на просьбы этого человека разрешить адрес
 m=1 в запросе — у читателя карта со сведениями о смене позиций; права изменились — придёт вся карта.
 """
 
 import asyncio
 import json
 
-from . import cards, dialog_db as ddb
+from . import cards, dialog_db as ddb, guard
 
 GROUPS = ("positions", "proposals", "questions")
 _snaps: dict[int, "Snap"] = {}
@@ -35,8 +37,10 @@ def blind_item(p: dict) -> dict:
     """Кто сколько раз передумал, видит только тот, у кого уже есть своя позиция: чужие переходы давят на выбор."""
     if "came" not in p:
         return p
-    calm = lambda xs: [dict(a, convinced=0) for a in xs]
-    return dict(p, came=[], left=[], reasons=[], **{"for": calm(p["for"]), "against": calm(p["against"])})
+
+    def calm(xs):
+        return [dict(a, convinced=0, gave=[], objections=calm(a["objections"]), examples=calm(a["examples"])) for a in xs]
+    return dict(p, came=[], left=[], reasons=[], **{k: calm(p[k]) for k in ("for", "against", "if", "examples")})
 
 
 class Snap:
@@ -46,10 +50,12 @@ class Snap:
     items: dict                  # id мысли верхнего уровня -> (мысль, версия последнего изменения)
     states: dict                 # номер сообщения -> ({s, els}, версия)
     rows: list                   # все сообщения по порядку
-    at: dict                     # номер -> место в rows
+    back: dict                   # номер вернувшегося сообщения -> версия
     stance: dict                 # pid -> позиция
     asks: dict
     off: dict
+    gave: dict                   # pid -> {сообщение: доводы, которые он больше не защищает}
+    places: dict                 # pid -> ответы организатора про адреса
     cards: dict                  # pid -> строки карточек
     board: dict
 
@@ -68,6 +74,9 @@ class Snap:
         for mid, o in self.off.get(pid, {}).items():
             if self.states[mid][0]["s"] != "hidden":
                 out.setdefault(mid, {})["off"] = o
+        for mid, o in self.gave.get(pid, {}).items():
+            if self.states[mid][0]["s"] != "hidden":
+                out.setdefault(mid, {})["gave"] = o
         return out
 
     def states_for(self, pid: str, ids) -> dict:
@@ -101,11 +110,12 @@ class Snap:
         else:
             msgs = self._once(("msgs", after), lambda: [view(r, "") for r in new])
         base = since if full == had_full else 0
-        return "".join(('{"v":', str(self.ver), ',"delta":true,"msgs":', msgs,
+        back = [view(r, pid) for r in self.rows if r["id"] <= after and self.back.get(r["id"], 0) > since] if self.back else []
+        return "".join(('{"v":', str(self.ver), ',"delta":true,"msgs":', msgs, ',"again":', dump(back),
                         ',"states":', self._once(("states", since), lambda: {i: s for i, (s, ver) in self.states.items() if ver > since}),
                         ',"map":', self._once(("map", base, full), lambda: self._changed_map(base, full)),
                         ',"full":', "true" if full else "false",
-                        ',"mine":', dump(self.personal(pid)), ',"cards":', dump(await self.cards_for(pid)),
+                        ',"mine":', dump(self.personal(pid)), ',"cards":', dump(await self.cards_for(pid)), ',"places":', dump(self.places.get(pid, [])),
                         ',"stuck":', "true" if stuck else "false", ',"nick":', dump(nick),
                         ',"closed":', "true" if self.d["status"] == "closed" else "false", "}"))
 
@@ -159,6 +169,10 @@ async def _build(did: int, old: Snap | None) -> Snap:
         now, o = {"s": r["state"], "els": els.get(r["id"], [])}, was.get(r["id"])
         s.states[r["id"]] = o if o and o[0] == now else (now, s.ver)
     s.rows = [r for r in s.rows if r["id"] in s.states]
+    s.back = dict(old.back) if old else {}
+    risen = {i for i, (x, _) in was.items() if x["s"] == "hidden" and i in s.states and s.states[i][0]["s"] != "hidden"}
+    if risen:
+        s.back.update({r["id"]: s.ver for r in s.rows if r["id"] in risen or r["rid"] in risen})
     known = {r["id"] for r in s.rows}
     s.states = {i: x for i, x in s.states.items() if i in known}        # пришло между двумя запросами: войдёт в следующую сборку
     for i, r in enumerate(s.rows):
@@ -173,6 +187,12 @@ async def _build(did: int, old: Snap | None) -> Snap:
                             "WHERE m.dialog_id=? AND e.active=1 ORDER BY o.rowid", (did,)):
         if l["msg_id"] in known:
             s.off.setdefault(l["pid"], {}).setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
+    s.gave = {}
+    for l in await ddb._all("SELECT l.msg_id, m.pid, e.id, e.text FROM d_chat_drop x JOIN d_chat_links l ON l.el_id=x.el_id JOIN d_chat m ON m.id=l.msg_id AND m.pid=x.pid "
+                            "JOIN d_chat_els e ON e.id=x.el_id WHERE x.dialog_id=? AND e.active=1 ORDER BY l.rowid", (did,)):
+        if l["msg_id"] in known:
+            s.gave.setdefault(l["pid"], {}).setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
+    s.places = await guard.answers(did)
     s.cards = {}
     for r in await ddb._all("SELECT * FROM d_chat_cards WHERE dialog_id=? AND status IN ('new','later') ORDER BY id", (did,)):
         s.cards.setdefault(r["pid"], []).append(r)

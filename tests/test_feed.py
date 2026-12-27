@@ -33,7 +33,8 @@ class Phone:
         for k, m in r["mine"].items():
             states[k] = {**states[k], **m}
         known = {p["id"]: p for g in r["map"]["order"] for p in x["map"][g]} | {int(k): p for k, p in r["map"]["set"].items()}
-        hid = "Сообщение скрыто организатором."
+        hid, back = "Сообщение скрыто.", {m["id"]: m for m in r["again"]}
+        x["msgs"] = [back.get(m["id"], m) for m in x["msgs"]]
         for m in x["msgs"] + r["msgs"]:
             if states[str(m["id"])]["s"] == "hidden":
                 m["text"] = hid
@@ -44,7 +45,7 @@ class Phone:
 
 
 def same(a, b):
-    for k in ("msgs", "states", "map", "cards", "nick", "closed", "stuck", "full"):
+    for k in ("msgs", "states", "map", "cards", "places", "nick", "closed", "stuck", "full"):
         assert a[k] == b[k], k
 
 
@@ -63,7 +64,7 @@ def test_changes_add_up_to_full_state(chat, monkeypatch):
         who, h = rnd.randrange(3), None
         h = H(chat.p[who])
         s = get(chat, who)
-        act = rnd.choice(["say", "say", "say", "detach", "restore", "ask", "card", "hide", "more"])
+        act = rnd.choice(["say", "say", "say", "detach", "restore", "ask", "card", "card", "hide", "show", "keep", "more"])
         mine = [m["id"] for m in s["msgs"] if m["mine"]]
         if act == "say":
             say(chat, who, rnd.choice(texts))
@@ -84,7 +85,16 @@ def test_changes_add_up_to_full_state(chat, monkeypatch):
                     break
         elif act == "card" and s["cards"]:
             c = rnd.choice(s["cards"])
-            chat.post("/api/d/1/chat/card", json={"id": c["id"], "act": rnd.choice(["later", "skip", "agree"]), "to": None}, headers=h)
+            chat.post("/api/d/1/chat/card", json={"id": c["id"], "act": rnd.choice(["later", "skip", "agree"]), "to": None, "drop": "mine" in c and rnd.random() < .6}, headers=h)
+        elif act == "keep":
+            for st in s["states"].values():
+                for o in st.get("gave", [])[:1]:
+                    chat.post("/api/d/1/chat/keep", json={"el": o["id"]}, headers=h)
+        elif act == "show":
+            for i, st in list(s["states"].items())[::-1]:
+                if st["s"] == "hidden":
+                    private(chat, f"/show 1 {i}")
+                    break
         elif act == "more":
             for x in chat.get("/api/d/1/chat/more", headers=h).json()["more"][:1]:
                 chat.post("/api/d/1/chat/card", json={"act": "take", "el": x["el"]}, headers=h)

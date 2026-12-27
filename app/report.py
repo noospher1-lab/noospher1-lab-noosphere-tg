@@ -94,6 +94,10 @@ async def build(d: dict) -> str:
     section("holds", "Что останавливал бот", _table(["Что", "Раз"], [
         ["Проверено сообщений", sum(r["what"] == "check" and not r["err"] for r in ai)],
         ["Остановлено: личные данные", sum(e["data"].get("what") == "privacy" for e in holds)],
+        ["Остановлено: непонятно, чей адрес", sum(e["data"].get("what") == "address" for e in holds)],
+        ["Попросили организатора разрешить адрес", count("hold_ask")],
+        ["Нажали «Здесь личные данные»", sum(e["kind"] == "flag" for e in events)],
+        ["Из них бот скрыл сообщение", len({e["data"].get("msg") for e in events if e["kind"] == "flag" and e["data"].get("verdict") == "private"})],
         ["Остановлено: оскорбление", sum(e["data"].get("what") == "insult" for e in holds)],
         ["Приняли вариант бота", count("hold_fix")], ["Взялись править сами", count("hold_self")],
         ["Отправили оскорбление как есть", count("hold_force")], ["Нажали «Бот ошибся»", count("hold_wrong")]], {1}),

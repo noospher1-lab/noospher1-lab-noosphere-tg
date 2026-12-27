@@ -110,7 +110,7 @@ async def _me(d: dict, x_pass: str | None) -> dict:
     return dict(p)
 
 
-RULES_V = 2        # изменились правила — поднять число, и их покажут всем заново
+RULES_V = 3        # изменились правила — поднять число, и их покажут всем заново
 
 
 async def _agreed(d: dict, pid: str) -> bool:
@@ -450,6 +450,9 @@ async def confirm(dialog_id: int, request: Request, x_pass: str | None = Header(
     if d["mode"] == "chat":      # позиция уйдёт в общий чат, правила те же, что у сообщения
         from . import chat
         held = await chat.check(dialog_id, p["pid"], "\n".join(dr["theses"]))
+        if held and held["kind"] == "address":
+            raise HTTPException(422, f"Непонятно, что находится по адресу {held['why']}. Нажмите «Исправить вручную» и напишите, что там, "
+                                     "или уберите адрес.")
         if held and held["kind"] == "privacy":
             raise HTTPException(422, f"По этому тексту вас или другого могут узнать: {held['why'] or 'личные данные'}. "
                                      "Нажмите «Исправить вручную» и уберите это.")
@@ -671,7 +674,10 @@ ADMIN_HELP = """Команды организатора:
 /invites N 20 — выдать 20 одноразовых кодов приглашения
 /access N open|invite — вход по коду или свободный
 /mode N chat|rounds — общий чат (по умолчанию) или раунды с карточками
-/hide N 45 — скрыть сообщение №45 в чате и убрать его с карты
+/hide N 45 — скрыть сообщение №45 в чате и его пересказ на карте
+/show N 45 — вернуть скрытое по ошибке
+/place N Садовая, 5 — разрешить писать об этом адресе. Без адреса — список разрешённых
+/noplace N Садовая, 5 — отказать в просьбе или забрать разрешение
 /intro N текст — поменять вводный текст
 /round N — закрыть раунд: собрать карточки, опубликовать карту, открыть следующий
 /finish N — закрыть последний раунд и завершить обсуждение
@@ -681,6 +687,7 @@ ADMIN_HELP = """Команды организатора:
 /speed N — сравнить быструю и вдумчивую раскладку на последних сообщениях; карту не меняет, стоит денег
 /interop N — выгрузка для других платформ в формате Metagov: чат и карта под никами, без личного
 /export N — все разговоры и ответы файлом (только на время теста)
+/checkup — проверить на 21 примере, что бот пропускает и что останавливает: адреса, телефоны, имена. Стоит пару центов
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
 Ссылка для участников: t.me/{bot}?start=dN
@@ -722,7 +729,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "interop", "dhelp", "voicetest"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "show", "place", "noplace", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "interop", "dhelp", "voicetest", "checkup"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -746,6 +753,15 @@ async def _report(send, bot, chat_id, d, caption):
         await bot.send_document(chat_id, f"report-{d['id']}.html", page, caption=caption, mime="text/html")
     else:
         await send(chat_id, "Выгрузка файлом недоступна.")
+
+
+async def _checkup(send, chat_id):
+    from . import guard
+    bad = await guard.checkup()
+    word = {"": "пропустить", "privacy": "остановить: личное", "address": "спросить, что там", "insult": "остановить: оскорбление"}
+    n = len(guard.EXAMPLES)
+    await send(chat_id, "\n\n".join([f"Верно {n - len(bad)} из {n}."] + [
+        f"«{_esc(t)}»\nНадо: {word[want]}. Вышло: {word.get(got, got)}." for t, want, got in bad])[:4000])
 
 
 async def _speed(send, chat_id, d):
@@ -798,6 +814,13 @@ async def _num_dialog(arg: str) -> tuple[dict, str]:
 async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
     if cmd == "dhelp":
         await send(chat_id, ADMIN_HELP.replace("{bot}", me["username"]))
+    elif cmd == "checkup":
+        if not facil.enabled():
+            await send(chat_id, "ИИ не подключён, проверять нечем.")
+        else:
+            await send(chat_id, "Проверяю. Это займёт до минуты.")
+            t = asyncio.create_task(_checkup(send, chat_id))
+            _bg.add(t); t.add_done_callback(_bg.discard)
     elif cmd == "voicetest":
         await send(chat_id, "Проверка: распознаёт ли ваш телефон речь сам, без сервера. Модель весит от 80 до 760 МБ, откройте по Wi-Fi.",
                    markup={"inline_keyboard": [[{"text": "Проверить голос", "web_app": {"url": f"{config.PUBLIC_URL}/voicetest"}}]]})
@@ -850,7 +873,28 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
             from . import chat
             if not rest.isdigit() or not await chat.hide(d["id"], int(rest)):
                 raise _Usage("Нет такого сообщения. Формат: /hide 1 45 (номер виден под сообщением)")
-            await send(chat_id, f"Сообщение {rest} скрыто и убрано с карты.")
+            await send(chat_id, f"Сообщение {rest} скрыто, его пересказ убран с карты. Ответы других людей остались. Вернуть: /show {d['id']} {rest}")
+        elif cmd == "show":
+            from . import chat
+            if not rest.isdigit() or not await chat.show(d["id"], int(rest)):
+                raise _Usage("Такого скрытого сообщения нет. Формат: /show 1 45")
+            await send(chat_id, f"Сообщение {rest} снова видно. ИИ разложит его по карте заново.")
+        elif cmd in ("place", "noplace"):
+            from . import chat, guard
+            if not rest:
+                ok = await guard.allowed(d["id"])
+                await send(chat_id, ("Можно писать об этих адресах:\n" + "\n".join(ok) if ok else "Разрешённых адресов нет.") +
+                           f"\n\nАдреса из вопроса и вводного текста разрешены сами.\nДобавить: /place {d['id']} Садовая, 5")
+                return
+            if len(rest) < 4:
+                raise _Usage("Напишите адрес: /place 1 Садовая, 5")
+            if cmd == "place":
+                await guard.allow(d["id"], rest)
+                await send(chat_id, f"Разрешено для всех в обсуждении {d['id']}: {rest[:120]}. Кто там живёт, писать всё равно нельзя.")
+            else:
+                n = await guard.refuse(d["id"], rest)
+                await send(chat_id, "Не разрешено." if n else "Такой просьбы или разрешения нет. Список: /place " + str(d["id"]))
+            chat.bump(d["id"])
         elif d["mode"] == "chat" and cmd == "round":
             raise _Usage("В общем чате раундов нет, карта растёт сама. Завершить обсуждение: "
                          f"/finish {d['id']}. Включить раунды: /mode {d['id']} rounds")

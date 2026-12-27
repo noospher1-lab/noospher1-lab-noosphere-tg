@@ -40,6 +40,15 @@ CREATE TABLE IF NOT EXISTS d_chat_agree (
     dialog_id  INTEGER NOT NULL,
     pid        TEXT NOT NULL,
     el_id      INTEGER NOT NULL,
+    hour       INTEGER NOT NULL DEFAULT 0,     -- когда; 0 — до того, как стали записывать
+    PRIMARY KEY (dialog_id, pid, el_id)
+);
+CREATE TABLE IF NOT EXISTS d_chat_drop (      -- человек сам сказал: этот свой довод больше не защищаю
+    dialog_id  INTEGER NOT NULL,
+    pid        TEXT NOT NULL,
+    el_id      INTEGER NOT NULL,
+    by_el      INTEGER,                        -- чужой довод, который переубедил
+    hour       INTEGER NOT NULL,
     PRIMARY KEY (dialog_id, pid, el_id)
 );
 """
@@ -48,6 +57,7 @@ OBJECTIONS = ("false", "offpoint", "doubt")
 
 async def init():
     await ddb._c().executescript(SCHEMA)
+    await ddb.add_column("d_chat_agree", "hour", "INTEGER NOT NULL DEFAULT 0")
     # карточки прежних версий, где просто стояли рядом две позиции: без ответа убираем, довод сможет прийти по делу
     await ddb._c().execute("DELETE FROM d_chat_cards WHERE kind='against' AND at_msg IS NOT NULL AND status IN ('new','later') "
                            "AND NOT EXISTS (SELECT 1 FROM d_chat_clash x WHERE x.dialog_id=d_chat_cards.dialog_id "
@@ -70,6 +80,7 @@ class Board:
             x["links"].setdefault(l["el_id"], []).append(l)
         for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
             x["signed"].setdefault(a["el_id"], set()).add(a["pid"])
+        x["dropped"] = {(r["pid"], r["el_id"]) for r in await ddb._all("SELECT pid, el_id FROM d_chat_drop WHERE dialog_id=?", (did,))}
         for c in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? ORDER BY rowid", (did,)):
             x["clash"].setdefault(c["a"], []).append(c["b"])
             x["clash"].setdefault(c["b"], []).append(c["a"])
@@ -84,7 +95,7 @@ class Board:
     def of(cls, did: int, pid: str, base: dict, mine: int | None) -> "Board":
         b = cls()
         b.did, b.pid, b.mine, b.msgs = did, pid, mine, base.get("msgs")
-        b.els, b.links, b.signed, b.clash = base["els"], base["links"], base["signed"], base["clash"]
+        b.els, b.links, b.signed, b.clash, b.dropped = base["els"], base["links"], base["signed"], base["clash"], base["dropped"]
         b.lost = bool(mine) and b.els.get(mine, {}).get("side") == "none"      # пока не определился
         return b
 
@@ -95,7 +106,7 @@ class Board:
         return m if m and m["state"] in ("linked", "ignored") else None
 
     def people(self, eid: int) -> set:
-        return {l["pid"] for l in self.links.get(eid, ())} | self.signed.get(eid, set())
+        return {l["pid"] for l in self.links.get(eid, ()) if (l["pid"], eid) not in self.dropped} | self.signed.get(eid, set())
 
     def leaning(self, e: dict) -> tuple[int, int] | None:
         """За какую позицию (+1) или против какой (-1) в итоге говорит довод. Возражение доводу переворачивает знак."""
@@ -309,9 +320,11 @@ async def _view(b: Board, r: dict) -> dict | None:
     if not src:
         return None
     argue = bool(e) and e["type"] == "argument" and bool(b.leaning(e))
+    hit = b.struck(e["id"]) if argue else None
     return {"id": r["id"], "kind": r["kind"], **({"lost": True} if b.lost else {}),
             **({"side": b.els[b.leaning(e)[0]]["text"]} if b.lost and r["kind"] == "against" else {}), "status": r["status"], "at": r["at_msg"], "el": e["id"] if e else None,
             "text": e["text"] if e else "", "yours": b.els[b.struck(e["id"])]["text"] if r["kind"] == "against" and b.struck(e["id"]) else "", "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]},
+            **({"mine": {"id": hit, "text": b.els[hit]["text"]}} if hit else {}),
             "answers": b.answers(e["id"])[:5] if e and r["kind"] in ("against", "question") else [], "agree": argue,
             "moves": [{"id": i, "text": b.els[i]["text"]} for i in b.moves(e)] if argue else []}
 
@@ -326,11 +339,27 @@ async def close(cid: int, status: str) -> None:
     await ddb._run("UPDATE d_chat_cards SET status=? WHERE id=?", (status, cid))
 
 
-async def agree(did: int, pid: str, card: dict, to) -> bool:
-    """to — позиция, в которую человек переходит, или None: согласен только с этим доводом."""
+async def keep(did: int, pid: str, el: int) -> bool:
+    """Человек снова за свой довод."""
+    if not await ddb._one("SELECT 1 FROM d_chat_drop WHERE dialog_id=? AND pid=? AND el_id=?", (did, pid, el)):
+        return False
+    await ddb._run("DELETE FROM d_chat_drop WHERE dialog_id=? AND pid=? AND el_id=?", (did, pid, el))
+    return True
+
+
+async def agree(did: int, pid: str, card: dict, to, drop: bool = False) -> bool:
+    """to — позиция, в которую человек переходит, или None: позиция прежняя.
+    drop — позиция прежняя, но свой довод, в который это бьёт, он больше не защищает."""
+    mine = card.get("mine")
+    if drop and (to is not None or not mine):
+        return False
     if to is not None and to not in [x["id"] for x in card["moves"]]:
         return False
-    await ddb._run("INSERT OR IGNORE INTO d_chat_agree (dialog_id, pid, el_id) VALUES (?,?,?)", (did, pid, card["el"]))
+    await ddb._run("INSERT OR IGNORE INTO d_chat_agree (dialog_id, pid, el_id, hour) VALUES (?,?,?,?)", (did, pid, card["el"], stance._hour()))
+    if drop:
+        await ddb._run("INSERT OR IGNORE INTO d_chat_drop (dialog_id, pid, el_id, by_el, hour) VALUES (?,?,?,?,?)",
+                       (did, pid, mine["id"], card["el"], stance._hour()))
+        await ddb._run("DELETE FROM d_chat_agree WHERE dialog_id=? AND pid=? AND el_id=?", (did, pid, mine["id"]))
     await close(card["id"], "agreed")
     if to is not None:
         await stance.move(did, pid, to, card["el"])
@@ -357,6 +386,7 @@ async def merged(did: int, a: int, b: int) -> None:
         if other != b:
             await clash(did, other, b)
     await ddb._run("DELETE FROM d_chat_clash WHERE dialog_id=? AND ? IN (a, b)", (did, a))
-    for t in ("d_chat_cards", "d_chat_agree"):
+    await ddb._run("UPDATE d_chat_drop SET by_el=? WHERE dialog_id=? AND by_el=?", (b, did, a))
+    for t in ("d_chat_cards", "d_chat_agree", "d_chat_drop"):
         await ddb._run(f"UPDATE OR IGNORE {t} SET el_id=? WHERE dialog_id=? AND el_id=?", (b, did, a))
         await ddb._run(f"DELETE FROM {t} WHERE dialog_id=? AND el_id=?", (did, a))

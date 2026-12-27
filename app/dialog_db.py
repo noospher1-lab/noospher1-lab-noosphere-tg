@@ -126,6 +126,12 @@ def _c():
     return db._c()
 
 
+async def add_column(table: str, name: str, kind: str):
+    """Новое поле в старой базе. Записанное раньше не меняется."""
+    if not any(r["name"] == name for r in await _all(f"PRAGMA table_info({table})")):
+        await _c().execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
+
 async def init():
     await _c().executescript(SCHEMA)
     if not any(r["name"] == "mode" for r in await _all("PRAGMA table_info(d_dialogs)")):

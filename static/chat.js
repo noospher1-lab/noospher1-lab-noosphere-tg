@@ -114,7 +114,7 @@ const Talk = (() => {
 
   /** Организатор скрыл сообщение: убрать его слова и отсюда, вместе с цитатами в чужих ответах. */
   function forget(states) {
-    const HID = "Сообщение скрыто организатором.";
+    const HID = "Сообщение скрыто.";
     for (const m of T.msgs.values()) {
       if ((states[m.id] || {}).s === "hidden") m.text = HID;
       if (m.reply && (states[m.reply.id] || {}).s === "hidden" && m.reply.text !== HID) {
@@ -148,6 +148,7 @@ const Talk = (() => {
 
   function takeMap(r) {
     T.stuck = !!r.stuck; T.full = !!r.full; T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
+    placeNews(r.places || []);
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id, lost: p.undecided });
@@ -164,7 +165,7 @@ const Talk = (() => {
     $("talkComposer").hidden = r.closed; $("talkClosed").hidden = !r.closed;
     $("talkPeople").textContent = r.map.people ? people(r.map.people) : "";
     drawStrip();
-    if (S.screen === "talkmap") drawMap();
+    if (S.screen === "talkmap") drawMap(); else $("talkmapBody").replaceChildren();
     if (S.screen === "waits") drawWaits();
     $("talkWaits").hidden = !T.cards.length; $("talkWaitsN").textContent = T.cards.length;
   }
@@ -181,6 +182,7 @@ const Talk = (() => {
     const stick = atEnd(), was = T.states, wasStuck = T.stuck;
     const fresh = r.msgs.filter(m => !T.msgs.has(m.id));
     T.states = r.states;
+    for (const m of r.again || []) if (T.msgs.has(m.id)) { T.msgs.set(m.id, m); const n = node(m.id); if (n) n.replaceWith(view(m)); }
     forget(r.states);
     const flying = [], hadCard = (inline() || {}).at;
     for (const [id, st] of Object.entries(r.states)) {
@@ -268,7 +270,7 @@ const Talk = (() => {
         m.reply ? el("button", { class: "quote" + (m.reply.part ? " part" : ""), type: "button", onclick: () => goTo(m.reply.id, m.reply.part && m.reply.text) },
           el("b", null, m.reply.nick), el("span", null, m.reply.text)) : null,
         m.via_ai || m.first ? el("span", { class: "via" }, [m.first && "первый ответ, ещё без чужих мнений", m.via_ai && "собран с ИИ"].filter(Boolean).join(" · ")) : null,
-        el("div", { class: "txt" }, hidden ? "Сообщение скрыто организатором." : m.text)),
+        el("div", { class: "txt" }, hidden ? "Сообщение скрыто." : m.text)),
       el("div", { class: "tfoot" }));
     fillFoot(box.lastChild, m, T.states[m.id]);
     return box;
@@ -286,13 +288,13 @@ const Talk = (() => {
     return kindWord(e);
   }
   const kindWord = e => (e.side ? (e.chip === "pr" && { for: "За предложение", against: "Против предложения" }[e.side] || KIND[e.side]) : e.chip === "q" ? "Вопрос" : e.chip === "pr" ? "Предложение" : "Позиция") + ": ";
-  const offKey = st => ((st && st.off) || []).map(o => o.id).join();
+  const offKey = st => ((st && st.off) || []).map(o => o.id).join() + "/" + ((st && st.gave) || []).map(o => o.id).join();
   const askKey = st => st && st.ask ? st.ask.id + st.ask.stage : "";
 
   function fillFoot(f, m, st) {
     f.replaceChildren();
     if (!st || st.s === "hidden") return;
-    const on = st.els.filter(id => T.els.has(id)), mayFix = m.mine && st.s === "linked" && !T.closed;
+    const left = (st.gave || []).map(o => o.id), on = st.els.filter(id => T.els.has(id) && !left.includes(id)), mayFix = m.mine && st.s === "linked" && !T.closed;
     for (const id of on) {
       const e = T.els.get(id);
       f.append(el("button", { class: "onmap", type: "button", onclick: () => openMap(id) },
@@ -302,6 +304,8 @@ const Talk = (() => {
     }
     if (st.off && !T.closed) f.append(el("div", { class: "off" }, el("span", null, "Вы сняли с карты. Само сообщение осталось в чате."),
       ...st.off.map(o => el("div", null, el("s", null, o.text), el("button", { type: "button", onclick: e => restore(m.id, o.id, e.target) }, "Вернуть")))));
+    if (st.gave) f.append(el("div", { class: "off" }, el("span", null, "Вы больше не защищаете этот довод. На карте это видно без вашего ника."),
+      ...st.gave.map(o => el("div", null, el("s", null, o.text), T.closed ? null : el("button", { type: "button", onclick: e => keepArgument(o.id, e.target) }, "Вернуть")))));
     if (st.ask && !T.closed) f.append(askPanel(st.ask));
     const c = inline();
     if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
@@ -310,8 +314,44 @@ const Talk = (() => {
     if (!T.closed) row.append(el("button", { type: "button", onclick: () => setReply(m) }, "Ответить"));
     if (mayFix && on.length < 2) row.append(el("button", { type: "button", onclick: () => detach(m.id) }, "Поняли не так"));
     if (m.mine) row.append(el("span", null, "Отправлено"));
+    else row.append(el("button", { type: "button", onclick: () => askFlag(m, row) }, "Личные данные?"));
     row.append(el("span", null, "№" + m.id));
     f.append(row);
+  }
+
+  /** Жалоба сама ничего не убирает: бот перечитает сообщение и скроет его, если там правда личное. */
+  function askFlag(m, row) {
+    if (row.parentNode.querySelector(".flagbox")) return;
+    const box = el("div", { class: "flagbox" }), done = text => box.replaceChildren(el("span", { class: "only" }, text));
+    const go = async () => {
+      done("Проверяем…");
+      try {
+        const { verdict } = await api("/chat/flag", { method: "POST", wait: 60000, body: { id: m.id } });
+        done({ private: "Да, личное. Сообщение скрыто.", none: "Проверили: личных данных не нашли.",
+          unclear: "Бот не уверен. Решит организатор, ему уже написали.", wait: "Проверка сейчас не отвечает. Организатору написали." }[verdict]);
+      } catch (e) { done(e.message); }
+    };
+    box.append(el("span", null, "Здесь чей-то дом, телефон или имя частного человека?"),
+      el("button", { type: "button", onclick: go }, "Да, проверить"), el("button", { type: "button", onclick: () => box.remove() }, "Нет"));
+    row.after(box);
+  }
+
+  async function keepArgument(id, btn) {
+    btn.disabled = true;
+    try { await api("/chat/keep", { method: "POST", body: { el: id } }); toast("Довод снова ваш"); } catch (e) { btn.disabled = false; toast(e.message); }
+  }
+
+  /** Организатор ответил про адрес: сказать один раз. */
+  function placeNews(xs) {
+    const key = "noo_places", id = x => S.id + ":" + x.id;
+    let seen; try { seen = JSON.parse(store.get(key) || "[]"); } catch (e) { seen = []; }
+    const x = xs.find(y => !seen.includes(id(y)));
+    if (!x || S.screen !== "talk" || !$("talkHold").hidden) return;
+    const box = $("talkHold");
+    box.replaceChildren(el("b", null, x.ok ? "Организатор разрешил этот адрес" : "Организатор не разрешил этот адрес"),
+      el("p", null, x.ok ? `«${x.text}»: сообщение с ним можно отправить. Кто там живёт, писать всё равно нельзя.` : "Напишите без него: мысль останется понятной."),
+      el("div", { class: "acts" }, el("button", { class: "secondary", type: "button", onclick: () => { store.set(key, JSON.stringify([...seen, id(x)].slice(-200))); box.hidden = true; placeNews(xs); } }, "Понятно")));
+    box.hidden = false;
   }
 
   function foot(id) {
@@ -396,9 +436,10 @@ const Talk = (() => {
     const box = el("article", { class: "ask bring", "data-card": c.id });
     const btn = (cls, text, f) => el("button", { class: cls, type: "button", onclick: f }, text);
     if (T.agreeing === c.id) {
-      box.append(el("b", null, c.lost ? "Согласны. Вы определились?" : "Согласны. Это меняет вашу позицию?"), el("p", { class: "fix" }, c.text),
+      box.append(el("b", null, c.lost ? "Согласны. Вы определились?" : "Согласны. Что это меняет?"), el("p", { class: "fix" }, c.text),
         el("div", { class: "acts" }, ...c.moves.map(p => btn("secondary", `Да, теперь: «${p.text}»`, () => cardAct({ id: c.id, act: "agree", to: p.id }, box))),
-          btn("primary", "Нет, согласен только с этим", () => cardAct({ id: c.id, act: "agree" }, box)),
+          c.mine ? btn("secondary", `Позиция прежняя, но свой довод «${c.mine.text}» снимаю`, () => cardAct({ id: c.id, act: "agree", drop: true }, box)) : null,
+          btn("primary", c.mine ? "Замечание верное, но мой довод в силе" : "Нет, согласен только с этим", () => cardAct({ id: c.id, act: "agree" }, box)),
           btn("link small", "Назад", () => { T.agreeing = null; redraw(c); })));
       return box;
     }
@@ -411,7 +452,7 @@ const Talk = (() => {
       c.answers.length ? el("details", null, el("summary", null, `На это уже ответили: ${c.answers.length}`), c.answers.map(a => el("p", null, a))) : null,
       el("div", { class: "acts two" },
         btn("primary", "Ответить", () => { show("talk"); setReply(T.msgs.get(c.msg.id) || c.msg, null, c.id); }),
-        c.agree ? btn("secondary", "Согласен", () => { T.agreeing = c.id; if (c.moves.length) redraw(c); else cardAct({ id: c.id, act: "agree" }, box); }) : null,
+        c.agree ? btn("secondary", "Согласен", () => { T.agreeing = c.id; if (c.moves.length || c.mine) redraw(c); else cardAct({ id: c.id, act: "agree" }, box); }) : null,
         c.status === "new" ? btn("secondary", "Подумаю", async () => { if (await cardAct({ id: c.id, act: "later" }, box)) toast("Отложено. Лежит в «Ждут вашего ответа», срока нет."); }) : null,
         btn("secondary", "Пропустить", () => cardAct({ id: c.id, act: "skip" }, box))),
       c.kind === "reply" ? null : el("p", { class: "only" }, c.kind === "why" ? "Вопрос видите только вы. Ответ уйдёт в общий чат." : "Эту карточку видите только вы. Ответ уйдёт в общий чат.")].filter(Boolean));
@@ -530,10 +571,11 @@ const Talk = (() => {
 
   function hold(h, boxId, inputId, again) {
     haptic("warning");
-    const box = $(boxId), input = $(inputId);
+    const box = $(boxId), input = $(inputId), where = h.kind === "address";
     box.replaceChildren(...[
-      el("b", null, h.kind === "privacy" ? "Это не отправить: по тексту вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
+      el("b", null, where ? "Непонятно, что по этому адресу" : h.kind === "privacy" ? "Это не отправить: по тексту вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
       h.why ? el("p", null, h.why) : null,
+      where ? el("p", null, "Если это школа, дорога, пустырь или другое место, о котором идёт спор, допишите, что там. Если там кто-то живёт, уберите адрес." + (h.fix ? " Например, так:" : "")) : null,
       h.kind === "privacy" ? el("p", null, h.fix ? "Сообщения в чате не удаляются, поэтому личное лучше обобщить. Например, так:" : "Сообщения в чате не удаляются. Уберите личное и отправьте снова.") : null,
       h.fix ? el("p", { class: "fix" }, h.fix) : null,
       el("div", { class: "acts" },
@@ -541,7 +583,14 @@ const Talk = (() => {
           track("hold_fix"); input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
         } }, "Отправить так") : null,
         el("button", { class: "secondary", type: "button", onclick: () => { track("hold_self"); box.hidden = true; input.focus(); } }, "Поправлю сам"),
-        h.kind === "privacy" ? null : el("button", { class: "secondary", type: "button", onclick: () => { track("hold_force"); again(true); } }, "Оставить как есть")),
+        where && h.place ? el("button", { class: "secondary", type: "button", onclick: async e => {
+          e.target.disabled = true; track("hold_ask");
+          try {
+            await api("/chat/place", { method: "POST", body: { text: h.place } });
+            e.target.replaceWith(el("span", { class: "only" }, "Спросили организатора. Разрешит, отправите это же сообщение. Текст остался в поле."));
+          } catch (x) { e.target.disabled = false; toast(x.message); }
+        } }, "Спросить организатора") : null,
+        h.kind !== "insult" ? null : el("button", { class: "secondary", type: "button", onclick: () => { track("hold_force"); again(true); } }, "Оставить как есть")),
       el("button", { class: "link small", type: "button", onclick: e => { track("hold_wrong"); e.target.replaceWith(el("span", { class: "only" }, "Отметили. Сам текст команда не видит.")); } }, "Бот ошибся, здесь этого нет")].filter(Boolean));
     box.hidden = false;
   }
@@ -592,15 +641,22 @@ const Talk = (() => {
     const name = id => (T.els.get(id) || { text: "другая позиция" }).text;
     const move = (xs, word) => xs.map(x => el("span", null, `${word} «${name(x.id)}»: `, el("b", null, x.n)));
     const WHAT = { false: "Основание оспаривают", offpoint: "Связь с выводом оспаривают", doubt: "Возражают" };
-    const objs = a => a.objections.map(o => el("div", { class: "about obj", "data-el": o.id },
-      el("span", { class: "what" }, WHAT[o.side] || WHAT.doubt), el("p", null, o.text), src(o), exs(o), objs(o)));
+    const won = x => x.convinced ? el("span", { class: "conv" }, `переубедил: ${x.convinced}`) : null;
+    const cut = t => t.length > 60 ? t.slice(0, 58).trim() + "…" : t;
+    /** Кто-то отказался от довода: сколько людей и где они теперь. Кто именно, не пишем. */
+    const gave = x => (x.gave || []).map(g => el("span", { class: "gave" },
+      `${g.won ? plural(g.n, "Переубеждён", "Переубеждены", "Переубеждены") : plural(g.n, "Передумал", "Передумали", "Передумали")}: ${g.n}, ` +
+      (g.to ? `теперь «${cut(name(g.to))}»` : "позиция прежняя")));
+    const count = x => x.people || "–";
+    const objs = a => a.objections.map(o => el("div", { class: "about obj" + (o.people ? "" : " empty"), "data-el": o.id },
+      el("span", { class: "what" }, `${WHAT[o.side] || WHAT.doubt}: ${count(o)}`), el("p", null, o.text), ...gave(o), won(o), src(o), exs(o), objs(o)));
     const exs = a => a.examples.length ? el("details", { class: "exs" }, el("summary", null, `Примеры: ${a.examples.length}`),
       a.examples.map(o => el("div", { class: "about", "data-el": o.id }, el("p", null, o.text), src(o), objs(o)))) : null;
     const WHY = [["problem", "Какую проблему решает"], ["for", "За"], ["against", "Против"], ["if", "При условии"]];
     const moves = p => p.came.length || p.left.length ? el("div", { class: "moves" }, move(p.came, "Пришли из"), move(p.left, "Ушли в"),
       p.reasons.length ? el("details", null, el("summary", null, "Почему передумали"), p.reasons.map(r => el("p", null, r.text))) : null) : null;
     const args = (p, side, title) => p[side].length ? el("div", { class: "side " + side }, el("h3", null, title),
-      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), a.convinced ? el("span", { class: "conv" }, `переубедил: ${a.convinced}`) : null, src(a), exs(a), objs(a))))) : null;
+      p[side].map(a => el("div", { class: "arg" + (a.people ? "" : " empty"), "data-el": a.id }, el("b", null, count(a)), el("div", null, el("p", null, a.text), ...gave(a), won(a), src(a), exs(a), objs(a))))) : null;
     const top = Math.max(1, m.people);
     const ps = [...m.positions].sort((a, b) => a.undecided - b.undecided || b.people - a.people || a.id - b.id);
     body.replaceChildren(el("p", { class: "question" }, S.info.question),
