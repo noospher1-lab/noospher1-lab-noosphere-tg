@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS d_ai (
 PRICES = {"claude-opus-5-6": (4, 5, .2, 20), "claude-opus-5-5": (4, 5, .2, 20), "claude-sonnet-5-6": (2, 2.5, .1, 10),
           "claude-sonnet-4-5": (3, 3.75, .3, 15), "claude-haiku-5-5": (.1, .125, .01, .5), "claude-haiku-4-5": (1, 1.25, .1, 5)}
 OUTSIDE = {"welcome", "no", "error"}                              # до входа
-INSIDE = {"open", "first", "chat", "map", "waits", "part", "error", "hold_fix", "hold_self", "hold_force", "hold_wrong", "hold_ask"}
+INSIDE = {"open", "first", "chat", "map", "waits", "part", "error", "hold_fix", "hold_self", "hold_force", "hold_wrong"}
 MAX_EVENTS = 50_000
 
 

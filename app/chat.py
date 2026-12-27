@@ -306,7 +306,7 @@ async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, 
         if info["status"] != "closed" and any(r["state"] == "pending" for r in rows):
             kick(dialog_id)      # остались неразобранные, например после перезапуска
     return {"v": s.ver, "msgs": [_msg(r, pid) for r in rows], "older": not v and len(rows) == PAGE,
-            "states": s.states_for(pid, ids), "map": s.map_for(pid), "full": s.open_moves(pid), "cards": await s.cards_for(pid), "places": s.places.get(pid, []),
+            "states": s.states_for(pid, ids), "map": s.map_for(pid), "full": s.open_moves(pid), "cards": await s.cards_for(pid),
             "stuck": dialog_id in _stuck, "nick": p["nick"], "closed": s.d["status"] == "closed"}
 
 
@@ -502,19 +502,6 @@ async def flag(dialog_id: int, request: Request, x_pass: str | None = Header(Non
     if v == "many":
         raise HTTPException(429, "Слишком много жалоб за час. Подождите.")
     return {"verdict": v}
-
-
-@router.post("/api/d/{dialog_id}/chat/place")
-async def place(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
-    """Попросить организатора разрешить адрес."""
-    d = await dialog._dialog(dialog_id)
-    p = await dialog._me(d, x_pass)
-    dialog._writable(d)
-    text = dialog._text(await dialog._body(request), "text", 200)
-    why = await guard.ask(dialog_id, p["pid"], text)
-    if why:
-        raise HTTPException(409, why)
-    return {"ok": True}
 
 
 async def _my_shift(dialog_id: int, request: Request, x_pass: str | None) -> tuple[dict, dict]:
@@ -807,7 +794,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
         return e if e and (type_ is None or e["type"] == type_) else None
 
     async def add(type_, text, parent=None, side=None):
-        text = (await guard.clean(did, " ".join(str(text or "").split()), saying))[:160]
+        text = guard.clean(" ".join(str(text or "").split()), saying)[:160]
         if not text:
             return None
         same = next((e for e in els.values() if e["type"] == type_ and e["parent_id"] == parent and

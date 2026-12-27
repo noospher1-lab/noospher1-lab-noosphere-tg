@@ -45,7 +45,7 @@ class Phone:
 
 
 def same(a, b):
-    for k in ("msgs", "states", "map", "cards", "places", "nick", "closed", "stuck", "full"):
+    for k in ("msgs", "states", "map", "cards", "nick", "closed", "stuck", "full"):
         assert a[k] == b[k], k
 
 

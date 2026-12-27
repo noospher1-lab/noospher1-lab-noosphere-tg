@@ -148,7 +148,6 @@ const Talk = (() => {
 
   function takeMap(r) {
     T.stuck = !!r.stuck; T.full = !!r.full; T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
-    placeNews(r.places || []);
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id, lost: p.undecided });
@@ -327,11 +326,10 @@ const Talk = (() => {
       done("Проверяем…");
       try {
         const { verdict } = await api("/chat/flag", { method: "POST", wait: 60000, body: { id: m.id } });
-        done({ private: "Да, личное. Сообщение скрыто.", none: "Проверили: личных данных не нашли.",
-          unclear: "Бот не уверен. Решит организатор, ему уже написали.", wait: "Проверка сейчас не отвечает. Организатору написали." }[verdict]);
+        done({ private: "Да, личное. Сообщение скрыто.", none: "Проверили: личных данных не нашли.", wait: "Проверка сейчас не отвечает. Организатору написали." }[verdict]);
       } catch (e) { done(e.message); }
     };
-    box.append(el("span", null, "Здесь чей-то дом, телефон или имя частного человека?"),
+    box.append(el("span", null, "Здесь адрес, телефон, чей-то аккаунт или имя частного человека?"),
       el("button", { type: "button", onclick: go }, "Да, проверить"), el("button", { type: "button", onclick: () => box.remove() }, "Нет"));
     row.after(box);
   }
@@ -339,19 +337,6 @@ const Talk = (() => {
   async function keepArgument(id, btn) {
     btn.disabled = true;
     try { await api("/chat/keep", { method: "POST", body: { el: id } }); toast("Довод снова ваш"); } catch (e) { btn.disabled = false; toast(e.message); }
-  }
-
-  /** Организатор ответил про адрес: сказать один раз. */
-  function placeNews(xs) {
-    const key = "noo_places", id = x => S.id + ":" + x.id;
-    let seen; try { seen = JSON.parse(store.get(key) || "[]"); } catch (e) { seen = []; }
-    const x = xs.find(y => !seen.includes(id(y)));
-    if (!x || S.screen !== "talk" || !$("talkHold").hidden) return;
-    const box = $("talkHold");
-    box.replaceChildren(el("b", null, x.ok ? "Организатор разрешил этот адрес" : "Организатор не разрешил этот адрес"),
-      el("p", null, x.ok ? `«${x.text}»: сообщение с ним можно отправить. Кто там живёт, писать всё равно нельзя.` : "Напишите без него: мысль останется понятной."),
-      el("div", { class: "acts" }, el("button", { class: "secondary", type: "button", onclick: () => { store.set(key, JSON.stringify([...seen, id(x)].slice(-200))); box.hidden = true; placeNews(xs); } }, "Понятно")));
-    box.hidden = false;
   }
 
   function foot(id) {
@@ -571,11 +556,10 @@ const Talk = (() => {
 
   function hold(h, boxId, inputId, again) {
     haptic("warning");
-    const box = $(boxId), input = $(inputId), where = h.kind === "address";
+    const box = $(boxId), input = $(inputId);
     box.replaceChildren(...[
-      el("b", null, where ? "Непонятно, что по этому адресу" : h.kind === "privacy" ? "Это не отправить: по тексту вас или другого могут узнать" : "Стоп. Это оскорбление, до сути могут не дочитать"),
+      el("b", null, h.kind === "privacy" ? "Это не отправить: адреса, контакты и личное в чат не пишем" : "Стоп. Это оскорбление, до сути могут не дочитать"),
       h.why ? el("p", null, h.why) : null,
-      where ? el("p", null, "Если это школа, дорога, пустырь или другое место, о котором идёт спор, допишите, что там. Если там кто-то живёт, уберите адрес." + (h.fix ? " Например, так:" : "")) : null,
       h.kind === "privacy" ? el("p", null, h.fix ? "Сообщения в чате не удаляются, поэтому личное лучше обобщить. Например, так:" : "Сообщения в чате не удаляются. Уберите личное и отправьте снова.") : null,
       h.fix ? el("p", { class: "fix" }, h.fix) : null,
       el("div", { class: "acts" },
@@ -583,13 +567,6 @@ const Talk = (() => {
           track("hold_fix"); input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
         } }, "Отправить так") : null,
         el("button", { class: "secondary", type: "button", onclick: () => { track("hold_self"); box.hidden = true; input.focus(); } }, "Поправлю сам"),
-        where && h.place ? el("button", { class: "secondary", type: "button", onclick: async e => {
-          e.target.disabled = true; track("hold_ask");
-          try {
-            await api("/chat/place", { method: "POST", body: { text: h.place } });
-            e.target.replaceWith(el("span", { class: "only" }, "Спросили организатора. Разрешит, отправите это же сообщение. Текст остался в поле."));
-          } catch (x) { e.target.disabled = false; toast(x.message); }
-        } }, "Спросить организатора") : null,
         h.kind !== "insult" ? null : el("button", { class: "secondary", type: "button", onclick: () => { track("hold_force"); again(true); } }, "Оставить как есть")),
       el("button", { class: "link small", type: "button", onclick: e => { track("hold_wrong"); e.target.replaceWith(el("span", { class: "only" }, "Отметили. Сам текст команда не видит.")); } }, "Бот ошибся, здесь этого нет")].filter(Boolean));
     box.hidden = false;

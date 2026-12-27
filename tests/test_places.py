@@ -35,67 +35,39 @@ def says(chat, spots=None, kind="", fix=""):
     chat.box["hold"] = {"kind": kind, "why": "", "fix": fix, "spots": spots or {}}
 
 
-def test_address_goes_by_what_it_is(chat):
-    t = "Снести заброшку на Садовой, 5 и сделать парк"
-    says(chat, {"Садовой, 5": "public"})
-    assert "id" in say(chat, 0, t).json()
-    says(chat, {"Садовой, 5": "private"})
-    assert say(chat, 0, t).json()["held"]["kind"] == "privacy"
-    says(chat, {"Садовой, 5": "unclear"})
-    h = say(chat, 0, t, force=True).json()["held"]                      # силой не пройти
-    assert h["kind"] == "address" and h["place"] == "Садовой, 5"
-    chat.box["hold"] = None                                             # ИИ про адрес промолчал: не пропускаем
-    assert say(chat, 0, t).json()["held"]["kind"] == "address"
-    assert say(chat, 0, "Мой номер 0671234567").json()["held"]["kind"] == "privacy"
+@pytest.mark.parametrize("text", ["@ivan_petrenko", "https://t.me/ivanp", "instagram.com/ivan.p", "wa.me/380671234567", "facebook.com/ivan.p"])
+def test_filter_sees_accounts(client, text):
+    from app import guard
+    assert [x["kind"] for x in guard.find("Пишите: " + text)] == ["contact"], text
+    assert guard.find("Вот новость: https://suspilne.media/12-novyna") == []
+
+
+def test_no_addresses_and_no_contacts(chat, monkeypatch):
+    from app import config
+    monkeypatch.setattr(config, "CHAT_PER_MINUTE", 99)
+    for t in ("Снести заброшку на Садовой, 5 и сделать парк", "Звоните 0671234567", "Пишите a.b@mail.com", "Его личка: @ivan_petrenko"):
+        chat.box["hold"] = None                                         # ИИ промолчал
+        assert say(chat, 0, t).json()["held"]["kind"] == "privacy", t
+        assert say(chat, 0, t, force=True).json()["held"]["kind"] == "privacy", t
+        says(chat, {guard_text(t): "yes"})
+        assert say(chat, 0, t).json()["held"]["kind"] == "privacy", t
+    says(chat, {"Майдане 2014": "none"})                                # ИИ говорит, что это не адрес
+    assert "id" in say(chat, 0, "На Майдане 2014 люди решали сами").json()
+    chat.box["hold"] = None
     assert "id" in say(chat, 0, "Без всяких адресов").json()
 
 
-def test_organizer_allows_address_for_one_dialog(chat):
-    from app import alarm
-    sent = []
-
-    async def send(uid, text):
-        sent.append(text)
-    alarm._send = send
-    try:
-        says(chat, {"Полевой, 12": "unclear"})
-        t = "Горсовет голосует за аренду на Полевой, 12"
-        assert say(chat, 1, t).json()["held"]["place"] == "Полевой, 12"
-        place = lambda who, x: chat.post("/api/d/1/chat/place", json={"text": x}, headers=H(chat.p[who]))
-        assert place(1, "Полевой, 12").status_code == 200 and place(1, "Полевой, 12").status_code == 200
-        assert place(1, "просто текст").status_code == 409
-        assert len(sent) == 1 and "/place 1 Полевой, 12" in sent[0] and "Клён" not in sent[0]
-        assert not private(chat, "/place 1 Полевая, 12", uid=555)       # чужим нельзя
-        assert "held" in say(chat, 1, t).json()
-        private(chat, "/place 1 ул. Полевая, 12")
-        assert "id" in say(chat, 1, t).json()
-        assert chat.box["asked"]["places"] and "Вопрос?" in chat.box["asked"]["topic"]
-        settled(chat)
-        assert [x["ok"] for x in get(chat, 1)["places"]] == [True] and get(chat, 0)["places"] == []
-        says(chat, {"Полевой, 12": "private"})
-        assert say(chat, 1, "Иван живёт на Полевой, 12").json()["held"]["kind"] == "privacy"   # кто там живёт, нельзя и с разрешением
-        private(chat, "/noplace 1 Полевая, 12")
-        says(chat, {"Полевой, 12": "unclear"})
-        assert "held" in say(chat, 1, t).json()
-        assert "Разрешённых адресов нет" in private(chat, "/place 1")[0]["text"]
-    finally:
-        alarm._send = None
-
-
-def test_address_in_question_is_allowed(chat):
-    private(chat, "/new Т | Отдавать ли в аренду участок на Полевой, 12?")
+def guard_text(t):
     from app import guard
-    says(chat, {"Полевой 12": "unclear"})
-    assert chat.portal.call(guard.judge, 2, "Нет, на Полевой 12 нужен парк") is None
-    assert chat.portal.call(guard.judge, 1, "Нет, на Полевой 12 нужен парк")["kind"] == "address"
+    return guard.find(t)[0]["text"]
 
 
 def test_retelling_brings_no_new_address(chat):
-    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [{"new": "proposal", "text": "Парк на Садовой, 5"}, {"new": "question", "text": "Что на Лесной, 9?"}]}]}
-    says(chat, {"Садовой, 5": "public"})
-    say(chat, 0, "Парк на Садовой, 5")
+    chat.box["place"] = lambda p: {"messages": [{"id": p["new"][0]["id"], "places": [{"new": "proposal", "text": "Как на Майдане 2014"}, {"new": "question", "text": "Что на Лесной, 9, спросить @ivan_p?"}]}]}
+    says(chat, {"Майдане 2014": "none"})
+    say(chat, 0, "Решать, как на Майдане 2014")
     m = settled(chat)["map"]
-    assert m["proposals"][0]["text"] == "Парк на Садовой, 5" and m["questions"][0]["text"] == "Что на [адрес убран]?"
+    assert m["proposals"][0]["text"] == "Как на Майдане 2014" and m["questions"][0]["text"] == "Что на [убрано], спросить [убрано]?"
 
 
 def base(chat):
@@ -274,7 +246,8 @@ def test_checkup_shows_only_mistakes(chat):
     assert private(chat, "/checkup", uid=555) == [] and get(chat)["msgs"] == []
 
 
-def test_every_example_with_address_is_seen_by_filter(client):
+def test_filter_backs_up_the_ai_on_examples(client):
     from app import guard
     for t, k in guard.EXAMPLES:
-        assert bool(guard.find(t)) == any(w in t for w in ("Садовой,", "Лесн", "Мира,", "Полевой,", "Соборной,", "Вишнёвой,", "067", "@", "кварт")), t
+        if k == "privacy" and "ноль" not in t:                          # номер словами видит только ИИ
+            assert guard.find(t), t

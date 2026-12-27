@@ -14,14 +14,13 @@
   mine    {номер: {ask, off, gave}} — всё личное целиком, оно маленькое
   map     {people, moved, order: {positions, proposals, questions}, set: {id: мысль}}; чего нет в order — убрано
   cards   личные карточки целиком
-  places  ответы организатора на просьбы этого человека разрешить адрес
 m=1 в запросе — у читателя карта со сведениями о смене позиций; права изменились — придёт вся карта.
 """
 
 import asyncio
 import json
 
-from . import cards, dialog_db as ddb, guard
+from . import cards, dialog_db as ddb
 
 GROUPS = ("positions", "proposals", "questions")
 _snaps: dict[int, "Snap"] = {}
@@ -55,7 +54,6 @@ class Snap:
     asks: dict
     off: dict
     gave: dict                   # pid -> {сообщение: доводы, которые он больше не защищает}
-    places: dict                 # pid -> ответы организатора про адреса
     cards: dict                  # pid -> строки карточек
     board: dict
 
@@ -115,7 +113,7 @@ class Snap:
                         ',"states":', self._once(("states", since), lambda: {i: s for i, (s, ver) in self.states.items() if ver > since}),
                         ',"map":', self._once(("map", base, full), lambda: self._changed_map(base, full)),
                         ',"full":', "true" if full else "false",
-                        ',"mine":', dump(self.personal(pid)), ',"cards":', dump(await self.cards_for(pid)), ',"places":', dump(self.places.get(pid, [])),
+                        ',"mine":', dump(self.personal(pid)), ',"cards":', dump(await self.cards_for(pid)),
                         ',"stuck":', "true" if stuck else "false", ',"nick":', dump(nick),
                         ',"closed":', "true" if self.d["status"] == "closed" else "false", "}"))
 
@@ -192,7 +190,6 @@ async def _build(did: int, old: Snap | None) -> Snap:
                             "JOIN d_chat_els e ON e.id=x.el_id WHERE x.dialog_id=? AND e.active=1 ORDER BY l.rowid", (did,)):
         if l["msg_id"] in known:
             s.gave.setdefault(l["pid"], {}).setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
-    s.places = await guard.answers(did)
     s.cards = {}
     for r in await ddb._all("SELECT * FROM d_chat_cards WHERE dialog_id=? AND status IN ('new','later') ORDER BY id", (did,)):
         s.cards.setdefault(r["pid"], []).append(r)
