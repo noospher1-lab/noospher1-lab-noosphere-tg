@@ -6,7 +6,7 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=7">
+<link rel="stylesheet" href="/static/dialog.css?v=10">
 </head>
 <body>
 <header id="top">
@@ -79,6 +79,7 @@
     <div class="qline"><span id="talkQuestion"></span></div>
     <div class="striphead"><h2>Карта мнений</h2><span id="talkPeople"></span><button type="button" id="talkAll">Открыть карту</button></div>
     <div id="talkStrip"></div>
+    <button type="button" id="talkWaits" hidden>Ждут вашего ответа <b id="talkWaitsN"></b></button>
   </div>
   <div id="talkScroll">
     <button type="button" class="link small" id="talkOlder" hidden>Показать раньше</button>
@@ -103,7 +104,17 @@
 <!-- карта чата -->
 <section id="talkmap" class="screen" hidden>
   <div id="talkmapBody"></div>
+  <button type="button" class="secondary" id="mapWaits">Доводы против моей позиции</button>
   <button type="button" class="secondary" id="talkmapBack">Вернуться в чат</button>
+</section>
+
+<!-- ждут вашего ответа -->
+<section id="waits" class="screen" hidden>
+  <h1>Ждут вашего ответа</h1>
+  <p class="hint">Срока нет: можно подумать и вернуться. Этот список видите только вы.</p>
+  <div id="waitsBody"></div>
+  <div id="waitsMore"></div>
+  <button type="button" class="secondary" id="waitsBack">Вернуться в чат</button>
 </section>
 
 <!-- разговор с фасилитатором -->
@@ -193,7 +204,7 @@
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=7"></script>
-<script src="/static/dialog.js?v=9"></script>
+<script src="/static/chat.js?v=8"></script>
+<script src="/static/dialog.js?v=10"></script>
 </body>
 </html>

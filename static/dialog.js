@@ -233,7 +233,8 @@ const ROOT = new Set(["home", "welcome"]);
 
 function show(name) {
   if (Rec.media) stopRec();
-  if (S.screen === "talk" || S.screen === "talkmap") { if (name !== "talk" && name !== "talkmap") Talk.leave(); }
+  const inChat = ["talk", "talkmap", "waits"];
+  if (inChat.includes(S.screen) && !inChat.includes(name)) Talk.leave();
   document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name; });
   S.screen = name;
   $("top").hidden = !S.me;
@@ -245,7 +246,7 @@ function show(name) {
 
 function back() {
   if (S.screen === "summary") show("chat");
-  else if (S.screen === "talkmap") show("talk");
+  else if (S.screen === "talkmap" || S.screen === "waits") show("talk");
   else if (S.screen === "backup") { loadHome(); }
   else loadHome();
 }

@@ -47,10 +47,12 @@ def get(c, who=0, q=""):
 
 
 def settled(c, who=0):
+    from app import chat as srv
     for _ in range(200):
-        s = get(c, who)
-        if all(x["s"] != "pending" for x in s["states"].values()):
-            return s
+        if all(t.done() for t in srv._tasks.values()):       # раскладка закончена целиком, вместе с карточками
+            s = get(c, who)
+            if all(x["s"] != "pending" for x in s["states"].values()):
+                return s
         time.sleep(0.02)
     raise AssertionError("не разложилось")
 

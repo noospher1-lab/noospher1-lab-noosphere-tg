@@ -11,6 +11,7 @@
 - Потом сильная модель раскладывает новые сообщения по карте: ответы на вопрос,
   доводы за и против, открытые вопросы. Она видит карту и только новое. Сервер
   принимает от неё только известные id. Числа людей считает база, не модель.
+- Людей с разных сторон сводят карточки «Ждут вашего ответа» (cards.py).
 - Автор может снять свою мысль с карты («меня поняли не так»).
 - Обновления идут длинным опросом: бесплатный туннель Cloudflare поток (SSE) не пропускает.
 - Время сообщения хранится с точностью до часа, участникам не показывается.
@@ -24,7 +25,7 @@ import time
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from . import config, dialog, dialog_db as ddb, facil, stance
+from . import cards, config, dialog, dialog_db as ddb, facil, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS d_chat (
     via_ai     INTEGER NOT NULL DEFAULT 0,        -- позиция, сформулированная с фасилитатором
     state      TEXT NOT NULL DEFAULT 'pending',   -- pending | linked | ignored | detached | hidden
     keep       INTEGER NOT NULL DEFAULT 0,        -- автор ответил, что позицию не менял
+    about_el   INTEGER,                           -- ответ на карточку: на какой именно довод
     hour       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS d_chat_d ON d_chat (dialog_id, id);
@@ -79,11 +81,12 @@ async def init():
     c = ddb._c()
     await c.executescript(SCHEMA)
     have = {r["name"] for r in await ddb._all("PRAGMA table_info(d_chat)")}
-    for col, kind in (("keep", "INTEGER NOT NULL DEFAULT 0"), ("quote", "TEXT NOT NULL DEFAULT ''")):
+    for col, kind in (("keep", "INTEGER NOT NULL DEFAULT 0"), ("quote", "TEXT NOT NULL DEFAULT ''"), ("about_el", "INTEGER")):
         if col not in have:
             await c.execute(f"ALTER TABLE d_chat ADD COLUMN {col} {kind}")
     await c.commit()
     await stance.init()
+    await cards.init()
 
 
 def _version(did: int) -> int:
@@ -126,13 +129,15 @@ async def build_map(did: int) -> dict:
             return False
         inside = st["now"].get(l["pid"]) == e["parent_id"]
         return inside == (e["side"] == "against") and any(
-            s["pid"] == l["pid"] and s["msg_id"] > l["msg_id"] and
+            s["pid"] == l["pid"] and s["msg_id"] >= l["msg_id"] and
             s["from_el" if e["side"] == "for" else "to_el"] == e["parent_id"] for s in st["shifts"])
 
     for l in links:
         if not gone(l):
             who.setdefault(l["el_id"], set()).add(l["pid"])
         msgs.setdefault(l["el_id"], []).append(l["msg_id"])
+    for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
+        who.setdefault(a["el_id"], set()).add(a["pid"])       # согласились по карточке
 
     def out(e):
         return {"id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], []),
@@ -235,6 +240,9 @@ async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, 
         rows.reverse()
         return {"msgs": [_msg(r, p["pid"]) for r in rows], "older": len(rows) == PAGE,
                 "states": await _state(dialog_id, p["pid"], rows[0]["id"] if rows else before)}
+    closed = d["status"] == "closed"
+    if not v and not closed:
+        await cards.on_open(dialog_id, p["pid"])
     if v:
         await _changed(dialog_id, v, config.CHAT_WAIT)
         d = await dialog._dialog(dialog_id)
@@ -251,6 +259,7 @@ async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, 
             kick(dialog_id)      # остались неразобранные, например после перезапуска
     return {"v": ver, "msgs": [_msg(r, p["pid"]) for r in rows], "older": not v and len(rows) == PAGE,
             "states": await _state(dialog_id, p["pid"], first), "map": await _map_for(d, p["pid"]),
+            "cards": [] if d["status"] == "closed" else await cards.read(dialog_id, p["pid"]),
             "nick": p["nick"], "closed": d["status"] == "closed"}
 
 
@@ -266,9 +275,10 @@ async def _limit(did: int, pid: str):
     _recent[pid] = xs + [now]
 
 
-async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False, quote: str = "") -> int:
-    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, hour) VALUES (?,?,?,?,?,?,?)",
-                         (did, pid, parent, quote, text, int(via_ai), int(time.time()) // 3600))
+async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False, quote: str = "",
+               about: int | None = None) -> int:
+    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, hour) VALUES (?,?,?,?,?,?,?,?)",
+                         (did, pid, parent, quote, text, int(via_ai), about, int(time.time()) // 3600))
     bump(did)
     kick(did)
     return mid
@@ -308,11 +318,45 @@ async def send(dialog_id: int, request: Request, x_pass: str | None = Header(Non
         quote = find_quote(to["text"], quote) if to and to["state"] != "hidden" else None
         if not quote:
             raise HTTPException(400, "Этих слов нет в исходном сообщении. Выделите кусок ещё раз.")
+    card = await cards.one(dialog_id, p["pid"], b.get("card")) if parent is not None else None
     await _limit(dialog_id, p["pid"])
     held = await check(text)
     if held and (held["kind"] == "privacy" or b.get("force") is not True):     # личные данные не проходят и с force
         return {"held": held}
-    return {"id": await post(dialog_id, p["pid"], text, parent, quote=quote)}
+    if parent is not None:
+        await cards.answered(dialog_id, p["pid"], parent)
+    if card:
+        await cards.close(card["id"], "answered")
+    return {"id": await post(dialog_id, p["pid"], text, parent, quote=quote, about=card["el"] if card else None)}
+
+
+@router.get("/api/d/{dialog_id}/chat/more")
+async def more(dialog_id: int, x_pass: str | None = Header(None)):
+    """Все доводы против позиции человека, которые ему ещё не приносили."""
+    d, p = await _enter(dialog_id, x_pass)
+    return {"more": await cards.more(dialog_id, p["pid"]) if d["status"] != "closed" else []}
+
+
+@router.post("/api/d/{dialog_id}/chat/card")
+async def card(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """Карточка: later — подумаю, skip — больше не приносить, agree — согласен (to — и перехожу), take — взять самому."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b = await dialog._body(request)
+    act, ok = b.get("act"), False
+    if act == "take":
+        ok = await cards.take(dialog_id, p["pid"], b.get("el"))
+    else:
+        c = await cards.one(dialog_id, p["pid"], b.get("id"))
+        if c and act in ("later", "skip"):
+            await cards.close(c["id"], "later" if act == "later" else "skipped")
+            ok = True
+        elif c and act == "agree" and c["agree"]:
+            ok = await cards.agree(dialog_id, p["pid"], c, b.get("to"))
+    if not ok:
+        raise HTTPException(409, "Эта карточка уже неактуальна.")
+    bump(dialog_id)
+    return {"ok": True}
 
 
 @router.post("/api/d/{dialog_id}/chat/detach")
@@ -376,7 +420,7 @@ async def why(dialog_id: int, request: Request, x_pass: str | None = Header(None
     if not (isinstance(el, int) and await ddb._one(
             "SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND type='argument' AND active=1", (el, dialog_id))):
         el = None
-    await ddb._run("UPDATE d_chat_shift SET reason=?, public=?, convinced=?, done=1 WHERE id=?",
+    await ddb._run("UPDATE d_chat_shift SET reason=?, public=?, convinced=COALESCE(?, convinced), done=1 WHERE id=?",
                    (reason, int(public), el, s["id"]))
     bump(dialog_id)
     return {"ok": True}
@@ -404,6 +448,9 @@ async def export(did: int) -> dict:
             "shifts": await ddb._all("SELECT p.nick, s.msg_id, s.from_el, s.to_el, s.status, s.reason, s.public, s.convinced "
                                      "FROM d_chat_shift s JOIN d_participants p ON p.dialog_id=s.dialog_id AND p.pid=s.pid "
                                      "WHERE s.dialog_id=? ORDER BY s.id", (did,)),
+            "cards": await ddb._all("SELECT p.nick, c.kind, c.el_id, c.msg_id, c.at_msg, c.status FROM d_chat_cards c "
+                                    "JOIN d_participants p ON p.dialog_id=c.dialog_id AND p.pid=c.pid "
+                                    "WHERE c.dialog_id=? ORDER BY c.id", (did,)),
             "map": await build_map(did)}
 
 
@@ -454,10 +501,11 @@ async def map_pass(did: int) -> bool:
             r = await ddb._one("SELECT id, pid, text FROM d_chat WHERE id=?", (m["parent_id"],))
             on = await ddb._all("SELECT el_id FROM d_chat_links WHERE msg_id=?", (m["parent_id"],))
             reply = {"id": r["id"], "who": who(r["pid"]), "text": r["text"][:400], "elements": [x["el_id"] for x in on],
-                     **({"quote": m["quote"]} if m["quote"] else {})}
+                     **({"quote": m["quote"]} if m["quote"] else {}),
+                     **({"about": m["about_el"]} if m["about_el"] in els else {})}
         st = await stance.of(did, m["pid"])
         items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, "text": m["text"],
-                      "position_now": st["el_id"] if st else None, **({"position_unchanged": True} if m["keep"] else {})})
+                      "position_now": st["el_id"] if st else None, "brought": await cards.seen(did, m["pid"]), **({"position_unchanged": True} if m["keep"] else {})})
     data = await facil.place_messages({
         "question": d["question"],
         "map": [{"id": e["id"], "type": e["type"], "text": e["text"],
@@ -493,9 +541,12 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         return eid
 
     places: dict[int, list] = {}
+    bring: dict[int, object] = {}
+    done = []
     for it in data.get("messages") if isinstance(data.get("messages"), list) else []:
         if isinstance(it, dict) and isinstance(it.get("id"), int) and isinstance(it.get("places"), list):
             places[it["id"]] = [x for x in it["places"] if isinstance(x, dict)][:4]
+            bring[it["id"]] = it.get("bring")
     for m in new:
         got = []
         for x in places.get(m["id"], []):
@@ -534,6 +585,8 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         await ddb._run("UPDATE d_chat SET state=? WHERE id=?", ("linked" if got else "ignored", m["id"]))
         if got and not m["keep"]:
             await stance.take(did, m["pid"], m["id"])
+        if got:
+            done.append(m)
     for x in data.get("merge") if isinstance(data.get("merge"), list) else []:
         a, b = (el(x.get("from")), el(x.get("into"))) if isinstance(x, dict) else (None, None)
         if not a or not b or a["id"] == b["id"] or a["type"] != b["type"] or \
@@ -545,10 +598,16 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         await ddb._run("UPDATE d_chat_els SET parent_id=? WHERE parent_id=?", (b["id"], a["id"]))
         await ddb._run("UPDATE d_chat_els SET active=0 WHERE id=?", (a["id"],))
         await stance.merged(did, a["id"], b["id"])
+        await cards.merged(did, a["id"], b["id"])
+        bring = {k: b["id"] if x == a["id"] else x for k, x in bring.items()}
         for e in els.values():
             if e["parent_id"] == a["id"]:
                 e["parent_id"] = b["id"]
         els.pop(a["id"])
+    for m in done:
+        await cards.replied(did, m)
+        if m["id"] not in await stance.asks(did, m["pid"]):      # сначала пусть ответит, не передумал ли
+            await cards.bring(did, m["pid"], m["id"], bring.get(m["id"]))
 
 
 async def stop():

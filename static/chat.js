@@ -4,7 +4,7 @@
 "use strict";
 
 const Talk = (() => {
-  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), loop: 0, sending: false };
+  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false };
   const list = () => $("talkMsgs"), pane = () => $("talkScroll");
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
@@ -107,7 +107,7 @@ const Talk = (() => {
   }
 
   function takeMap(r) {
-    T.map = r.map; T.v = r.v; T.closed = r.closed;
+    T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id });
@@ -121,6 +121,8 @@ const Talk = (() => {
     $("talkPeople").textContent = r.map.people ? people(r.map.people) : "";
     drawStrip();
     if (S.screen === "talkmap") drawMap();
+    if (S.screen === "waits") drawWaits();
+    $("talkWaits").hidden = !T.cards.length; $("talkWaitsN").textContent = T.cards.length;
   }
 
   function reset(r) {
@@ -135,7 +137,7 @@ const Talk = (() => {
     const stick = atEnd(), was = T.states;
     const fresh = r.msgs.filter(m => !T.msgs.has(m.id));
     T.states = r.states;
-    const flying = [];
+    const flying = [], hadCard = (inline() || {}).at;
     for (const [id, st] of Object.entries(r.states)) {
       const old = was[id];
       if (T.msgs.has(+id) && old && old.s === "pending" && st.s === "linked") st.els.forEach(e => flying.push([+id, e]));
@@ -147,6 +149,7 @@ const Talk = (() => {
       if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b)) refresh(id);
       else if (b.els.length) foot(id);      // формулировка на карте могла смениться
     }
+    if (hadCard && hadCard !== (inline() || {}).at && T.msgs.has(hadCard)) foot(hadCard);
     for (const m of fresh) { T.msgs.set(m.id, m); list().append(view(m)); }
     empty();
     if (stick || fresh.some(m => m.mine)) toEnd(); else if (fresh.length) $("talkDown").hidden = false;
@@ -201,6 +204,8 @@ const Talk = (() => {
       if (mayFix && on.length > 1) f.append(el("button", { class: "wrong", type: "button", onclick: () => detach(m.id, id) }, "Поняли не так"));
     }
     if (st.ask && !T.closed) f.append(askPanel(st.ask));
+    const c = inline();
+    if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
     if (st.s === "pending") f.append(el("span", { class: "reading" }, "ИИ читает"));
     const row = el("div", { class: "row" });
     if (!T.closed) row.append(el("button", { type: "button", onclick: () => setReply(m) }, "Ответить"));
@@ -274,6 +279,67 @@ const Talk = (() => {
     autosize(t);
     return box;
   }
+
+  // --- «ждут вашего ответа»: довод другой стороны или ответ лично вам -------------------
+
+  /** В чате под своим сообщением видна только последняя новая карточка, остальные ждут в списке. */
+  const inline = () => T.cards.filter(c => c.status === "new" && c.at).pop();
+
+  async function cardAct(body, box) {
+    box.querySelectorAll("button").forEach(b => { b.disabled = true; });
+    try { await api("/chat/card", { method: "POST", body }); haptic("success"); return true; }
+    catch (e) { toast(e.message, 5000); return false; }
+    finally { box.querySelectorAll("button").forEach(b => { b.disabled = false; }); }
+  }
+
+  function cardBox(c) {
+    const box = el("article", { class: "ask bring", "data-card": c.id });
+    const btn = (cls, text, f) => el("button", { class: cls, type: "button", onclick: f }, text);
+    if (T.agreeing === c.id) {
+      box.append(el("b", null, "Согласны. Это меняет вашу позицию?"), el("p", { class: "fix" }, c.text),
+        el("div", { class: "acts" }, ...c.moves.map(p => btn("secondary", `Да, теперь: «${p.text}»`, () => cardAct({ id: c.id, act: "agree", to: p.id }, box))),
+          btn("primary", "Нет, согласен только с этим", () => cardAct({ id: c.id, act: "agree" }, box)),
+          btn("link small", "Назад", () => { T.agreeing = null; redraw(c); })));
+      return box;
+    }
+    const title = { against: `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
+    box.append(...[el("b", null, title),
+      c.kind !== "reply" && c.text !== c.msg.text ? el("p", { class: "fix" }, c.text) : null,
+      el("button", { class: "quote", type: "button", onclick: () => goTo(c.msg.id) }, el("b", null, c.msg.nick), el("span", null, c.msg.text)),
+      c.answers.length ? el("details", null, el("summary", null, `На это уже ответили: ${c.answers.length}`), c.answers.map(a => el("p", null, a))) : null,
+      el("div", { class: "acts two" },
+        btn("primary", "Ответить", () => { show("talk"); setReply(c.msg, null, c.id); }),
+        c.agree ? btn("secondary", "Согласен", () => { T.agreeing = c.id; if (c.moves.length) redraw(c); else cardAct({ id: c.id, act: "agree" }, box); }) : null,
+        c.status === "new" ? btn("secondary", "Подумаю", async () => { if (await cardAct({ id: c.id, act: "later" }, box)) toast("Отложено. Лежит в «Ждут вашего ответа», срока нет."); }) : null,
+        btn("secondary", "Пропустить", () => cardAct({ id: c.id, act: "skip" }, box))),
+      c.kind === "reply" ? null : el("p", { class: "only" }, "Эту карточку видите только вы. Ответ уйдёт в общий чат.")].filter(Boolean));
+    return box;
+  }
+
+  function redraw(c) { if (S.screen === "waits") drawWaits(); else if (c.at) foot(c.at); }
+
+  function drawWaits() {
+    const body = $("waitsBody"), cs = [...T.cards].reverse();
+    body.replaceChildren(...(cs.length ? cs.map(cardBox) : [el("p", { class: "empty" }, "Сейчас ответа от вас никто не ждёт.")]));
+  }
+
+  /** Сами приносим по одному, но всё остальное человек может взять сам. */
+  async function openWaits() {
+    show("waits"); drawWaits();
+    const box = $("waitsMore"); box.replaceChildren();
+    if (T.closed) return;
+    try {
+      const { more } = await api("/chat/more");
+      if (more.length) box.append(el("h3", null, "Ещё доводы против вашей позиции"), ...more.map(x => {
+        const row = el("div", { class: "morerow" });
+        row.append(el("p", null, x.text), el("button", { class: "secondary", type: "button", onclick: async () => {
+          if (await cardAct({ act: "take", el: x.el }, row)) row.remove();
+        } }, "Взять"));
+        return row;
+      }));
+    } catch (e) { toast(e.message); }
+  }
+
   function refresh(id) {
     if (T.states[id] && T.states[id].s === "hidden") { const n = node(id); if (n) n.replaceWith(view(T.msgs.get(id))); }
     else foot(id);
@@ -329,7 +395,8 @@ const Talk = (() => {
 
   // --- отправка ---------------------------------------------------------------------
 
-  function setReply(m, part) {
+  function setReply(m, part, card) {
+    T.card = m && card ? card : null;
     T.reply = m ? m.id : null; T.quote = m && part ? part : null;
     $("talkReply").hidden = !m;
     if (m) { $("talkReplyNick").textContent = m.mine ? "вы" : m.nick; $("talkReplyText").textContent = part ? `«${part}»` : m.text; $("talkInput").focus(); }
@@ -341,7 +408,7 @@ const Talk = (() => {
     T.sending = true; $("talkSend").disabled = true; $("talkHold").hidden = true;
     $("talkSend").classList.add("wait");
     try {
-      const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, quote: T.quote || null, force: !!force } });
+      const r = await api("/chat", { method: "POST", body: { text, parent_id: T.reply, quote: T.quote || null, card: T.card, force: !!force } });
       if (r.held) { hold(r.held, "talkHold", "talkInput", send); return; }
       input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
     } catch (e) { toast(e.message, 5000); }
@@ -495,6 +562,8 @@ const Talk = (() => {
     $("talkDown").onclick = toEnd;
     $("talkAll").onclick = () => openMap();
     $("talkmapBack").onclick = () => show("talk");
+    $("talkWaits").onclick = openWaits; $("mapWaits").onclick = openWaits;
+    $("waitsBack").onclick = () => show("talk");
     pane().addEventListener("scroll", () => { if (atEnd()) $("talkDown").hidden = true; }, { passive: true });
     autosize($("talkInput")); wireMic("talkMic", "talkInput");
   }

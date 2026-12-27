@@ -87,6 +87,16 @@ async def accept(s: dict):
     await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (s["to_el"], s["dialog_id"], s["pid"]))
 
 
+async def move(did: int, pid: str, to: int, convinced: int):
+    """Человек сам сказал, что чужой довод его переубедил. Дальше его спросят почему, как при любой смене."""
+    st = await of(did, pid)
+    last = await ddb._one("SELECT MAX(id) AS id FROM d_chat WHERE dialog_id=? AND pid=? AND state<>'hidden'", (did, pid))
+    await ddb._run("UPDATE d_chat_shift SET status='stale' WHERE dialog_id=? AND pid=? AND status='ask'", (did, pid))
+    await ddb._run("INSERT INTO d_chat_shift (dialog_id, pid, msg_id, from_el, to_el, status, convinced) VALUES (?,?,?,?,?,'yes',?)",
+                   (did, pid, last["id"], st["el_id"], to, convinced))
+    await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (to, did, pid))
+
+
 async def refuse(s: dict) -> bool:
     """Позиция прежняя. True — от сообщения на карте ничего не осталось, его надо разложить заново как довод."""
     await ddb._run("UPDATE d_chat_shift SET status='no' WHERE id=?", (s["id"],))
