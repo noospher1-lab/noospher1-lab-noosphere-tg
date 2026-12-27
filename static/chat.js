@@ -103,7 +103,7 @@ const Talk = (() => {
 
   function keepArg(a, chip) {
     T.els.set(a.id, { text: a.text, chip, side: a.side });
-    a.objections.forEach(o => keepArg(o, chip));
+    a.objections.concat(a.examples).forEach(o => keepArg(o, chip));
   }
 
   function takeMap(r) {
@@ -111,7 +111,11 @@ const Talk = (() => {
     T.els = new Map();
     for (const p of r.map.positions) {
       T.els.set(p.id, { text: p.text, chip: p.id });
-      for (const s of ["for", "against"]) for (const a of p[s]) keepArg(a, p.id);
+      for (const a of [...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, p.id);
+    }
+    for (const p of r.map.proposals) {
+      T.els.set(p.id, { text: p.text, chip: "pr" });
+      for (const a of [...p.problem, ...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, "pr");
     }
     for (const q of r.map.questions) {
       T.els.set(q.id, { text: q.text, chip: "q" });
@@ -146,7 +150,7 @@ const Talk = (() => {
     takeMap(r);
     for (const id of T.msgs.keys()) {
       const a = was[id], b = r.states[id];
-      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b)) refresh(id);
+      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b) || offKey(a) !== offKey(b)) refresh(id);
       else if (b.els.length) foot(id);      // формулировка на карте могла смениться
     }
     if (hadCard && hadCard !== (inline() || {}).at && T.msgs.has(hadCard)) foot(hadCard);
@@ -190,6 +194,10 @@ const Talk = (() => {
     return box;
   }
 
+  /** Каждая мысль подписана словом: человеку сразу видно, чем её посчитал ИИ. */
+  const KIND = { for: "За", against: "Против", if: "Условие", example: "Пример", problem: "Проблема", about: "К вопросу", false: "Возражение", offpoint: "Возражение", doubt: "Возражение" };
+  const kindName = e => (e.side ? (e.chip === "pr" && { for: "За предложение", against: "Против предложения" }[e.side] || KIND[e.side]) : e.chip === "q" ? "Вопрос" : e.chip === "pr" ? "Предложение" : "Позиция") + ": ";
+  const offKey = st => ((st && st.off) || []).map(o => o.id).join();
   const askKey = st => st && st.ask ? st.ask.id + st.ask.stage : "";
 
   function fillFoot(f, m, st) {
@@ -199,10 +207,12 @@ const Talk = (() => {
     for (const id of on) {
       const e = T.els.get(id);
       f.append(el("button", { class: "onmap", type: "button", onclick: () => openMap(id) },
-        el("i", { class: "k " + (e.side || (e.chip === "q" ? "q" : "p")) }), el("span", null, e.text)));
+        el("i", { class: "k " + (e.side || (e.chip === "q" || e.chip === "pr" ? e.chip : "p")) }), el("span", null, el("b", null, kindName(e)), e.text)));
       // мыслей несколько — каждую можно снять отдельно
       if (mayFix && on.length > 1) f.append(el("button", { class: "wrong", type: "button", onclick: () => detach(m.id, id) }, "Поняли не так"));
     }
+    if (st.off && !T.closed) f.append(el("div", { class: "off" }, el("span", null, "Вы сняли с карты. Само сообщение осталось в чате."),
+      ...st.off.map(o => el("div", null, el("s", null, o.text), el("button", { type: "button", onclick: e => restore(m.id, o.id, e.target) }, "Вернуть")))));
     if (st.ask && !T.closed) f.append(askPanel(st.ask));
     const c = inline();
     if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
@@ -435,8 +445,13 @@ const Talk = (() => {
     box.hidden = false;
   }
 
+  async function restore(id, one, btn) {
+    btn.disabled = true;
+    try { await api("/chat/restore", { method: "POST", body: { id, el: one } }); } catch (e) { btn.disabled = false; toast(e.message); }
+  }
+
   async function detach(id, one) {
-    try { await api("/chat/detach", { method: "POST", body: { id, el: one || null } }); toast("Мысль снята с карты. Можно написать её иначе."); }
+    try { await api("/chat/detach", { method: "POST", body: { id, el: one || null } }); toast("Мысль снята с карты, сообщение осталось в чате"); }
     catch (e) { toast(e.message); }
   }
 
@@ -455,6 +470,7 @@ const Talk = (() => {
       onclick: () => openMap(id) }, el("b", null, n), el("span", null, text));
     const m = T.map;
     s.replaceChildren(...m.positions.map(p => item(p.id, p.people, p.text, "")));
+    if (m.proposals.length) s.append(item("pr", m.proposals.length, plural(m.proposals.length, "предложение", "предложения", "предложений"), "q pr"));
     if (m.questions.length) s.append(item("q", m.questions.length, plural(m.questions.length, "открытый вопрос", "открытых вопроса", "открытых вопросов"), "q"));
     if (!s.children.length) s.append(el("span", { class: "none" }, "Здесь появятся мнения из чата"));
     s.scrollLeft = x;
@@ -463,6 +479,7 @@ const Talk = (() => {
   function openMap(focus) {
     show("talkmap"); drawMap(); track("map");
     const n = focus && $("talkmapBody").querySelector(`[data-el="${focus}"]`);
+    for (let d = n; d && (d = d.closest("details")); d = d.parentElement) d.open = true;
     if (n) { n.scrollIntoView({ block: "center" }); n.classList.add("hot"); setTimeout(() => n.classList.remove("hot"), 1800); }
   }
 
@@ -474,11 +491,14 @@ const Talk = (() => {
     const move = (xs, word) => xs.map(x => el("span", null, `${word} «${name(x.id)}»: `, el("b", null, x.n)));
     const WHAT = { false: "Основание оспаривают", offpoint: "Связь с выводом оспаривают", doubt: "Возражают" };
     const objs = a => a.objections.map(o => el("div", { class: "about obj", "data-el": o.id },
-      el("span", { class: "what" }, WHAT[o.side] || WHAT.doubt), el("p", null, o.text), src(o), objs(o)));
+      el("span", { class: "what" }, WHAT[o.side] || WHAT.doubt), el("p", null, o.text), src(o), exs(o), objs(o)));
+    const exs = a => a.examples.length ? el("details", { class: "exs" }, el("summary", null, `Примеры: ${a.examples.length}`),
+      a.examples.map(o => el("div", { class: "about", "data-el": o.id }, el("p", null, o.text), src(o), objs(o)))) : null;
+    const WHY = [["problem", "Какую проблему решает"], ["for", "За"], ["against", "Против"], ["if", "При условии"]];
     const moves = p => p.came.length || p.left.length ? el("div", { class: "moves" }, move(p.came, "Пришли из"), move(p.left, "Ушли в"),
       p.reasons.length ? el("details", null, el("summary", null, "Почему передумали"), p.reasons.map(r => el("p", null, r.text))) : null) : null;
     const args = (p, side, title) => p[side].length ? el("div", { class: "side " + side }, el("h3", null, title),
-      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), a.convinced ? el("span", { class: "conv" }, `переубедил: ${a.convinced}`) : null, src(a), objs(a))))) : null;
+      p[side].map(a => el("div", { class: "arg", "data-el": a.id }, el("b", null, a.people), el("div", null, el("p", null, a.text), a.convinced ? el("span", { class: "conv" }, `переубедил: ${a.convinced}`) : null, src(a), exs(a), objs(a))))) : null;
     const top = Math.max(1, m.people);
     const ps = [...m.positions].sort((a, b) => b.people - a.people || a.id - b.id);
     body.replaceChildren(el("p", { class: "question" }, S.info.question),
@@ -487,12 +507,17 @@ const Talk = (() => {
         el("div", { class: "t" }, p.text),
         el("div", { class: "stat" }, el("span", null, el("b", null, p.people), ` из ${m.people} в чате`)),
         el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
-        moves(p), args(p, "for", "За"), args(p, "against", "Против"),
+        moves(p), args(p, "for", "За"), args(p, "against", "Против"), args(p, "if", "При условии"), exs(p),
         src(p, "Сообщения, где названа эта позиция"))));
+    if (m.proposals.length) body.append(el("article", { class: "pcard", "data-el": "pr" }, el("div", { class: "t" }, "Предложения"),
+      el("p", { class: "hint" }, "Что люди предлагают сделать. Чтобы поддержать или возразить, ответьте на сообщение в чате."),
+      m.proposals.map(p => el("div", { class: "prop", "data-el": p.id }, el("p", { class: "ptext" }, p.text),
+        el("div", { class: "stat" }, el("span", null, el("b", null, p.people), " " + plural(p.people, "поддерживает", "поддерживают", "поддерживают"))),
+        src(p), WHY.map(([k, title]) => args(p, k, title)), exs(p)))));
     if (m.questions.length) body.append(el("article", { class: "pcard", "data-el": "q" }, el("div", { class: "t" }, "Открытые вопросы"),
       m.questions.map(q => el("div", { class: "arg", "data-el": q.id }, el("b", null, "?"), el("div", null, el("p", null, q.text), src(q),
         q.about.map(a => el("div", { class: "about", "data-el": a.id }, el("p", null, a.text), src(a), objs(a))))))));
-    if (!ps.length && !m.questions.length) body.append(el("p", { class: "empty" }, "Карта пока пустая. Она растёт сама, когда люди пишут в чат."));
+    if (!ps.length && !m.questions.length && !m.proposals.length) body.append(el("p", { class: "empty" }, "Карта пока пустая. Она растёт сама, когда люди пишут в чат."));
     else body.append(el("p", { class: "hint" }, "ИИ раскладывает сообщения и может ошибиться. Если вас поняли не так, нажмите «Поняли не так» под своим сообщением."));
   }
 

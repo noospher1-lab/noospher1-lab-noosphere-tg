@@ -483,3 +483,25 @@ def test_objection_stands_under_argument(chat):
     say(chat, 2, "ещё"); settled(chat)
     assert {"id": s["map"]["positions"][0]["for"][0]["objections"][0]["id"], "type": "argument", "text": "Выросли на 10%",
             "argument": arg, "side": "false"} in chat.box["calls"][-1]["map"]
+
+
+def test_taken_off_thought_can_be_put_back(chat):
+    from app import chat as srv, dialog_db as ddb
+    chat.box["place"] = by_text
+    m = say(chat, 0, "нет, потому: некогда").json()["id"]
+    before = people(settled(chat))
+    chat.post("/api/d/1/chat/detach", json={"id": m}, headers=H(chat.p[0]))
+    s = get(chat, 0)
+    assert s["msgs"][0]["text"] == "нет, потому: некогда" and s["map"]["positions"] == []
+    off = s["states"][str(m)]["off"]
+    assert [o["text"] for o in off] == ["Нет", "некогда"]
+    say(chat, 1, "да"); settled(chat, 1)
+    assert "off" not in get(chat, 1)["states"][str(m)]                  # чужое снятое не видно
+    back = lambda who, el: chat.post("/api/d/1/chat/restore", json={"id": m, "el": el}, headers=H(chat.p[who])).status_code
+    assert back(1, off[0]["id"]) == 404 and back(0, 999) == 404
+    chat.portal.call(ddb._run, "DELETE FROM d_chat_off")                # снято до обновления: помнит журнал
+    chat.portal.call(srv.init)
+    assert [o["text"] for o in get(chat, 0)["states"][str(m)]["off"]] == ["Нет", "некогда"]
+    assert back(0, off[0]["id"]) == 200 and back(0, off[1]["id"]) == 200 and back(0, off[1]["id"]) == 404
+    s = get(chat, 0)
+    assert people(s) == dict(before, Да=1) and "off" not in s["states"][str(m)]

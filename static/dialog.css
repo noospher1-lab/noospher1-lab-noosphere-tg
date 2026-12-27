@@ -202,6 +202,8 @@ input:focus, textarea:focus { border-color: var(--btn); }
 .moved { font-size: 15px; } .moves { display: flex; flex-direction: column; gap: 3px; font-size: 14px; color: var(--hint); }
 .moves b { color: var(--fg); } .moves summary { cursor: pointer; color: var(--link); padding: 4px 0; } .moves details p { color: var(--fg); padding: 4px 0 4px 10px; border-left: 2px solid var(--sep); margin-bottom: 5px; }
 .conv { display: block; font-size: 13px; color: var(--ok); }
+.tfoot .off { font-size: 13px; color: var(--hint); } .tfoot .off div { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; padding: 3px 0; }
+.tfoot .off s { overflow-wrap: anywhere; min-width: 0; } .tfoot .off button { border: 0; background: none; color: var(--link); padding: 6px 0; font-size: 14px; cursor: pointer; }
 .tmsg .txt { -webkit-user-select: text; user-select: text; }
 .tmsg .quote.part span { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 mark { background: var(--warn); color: #15191d; border-radius: 3px; }
@@ -227,6 +229,13 @@ mark { background: var(--warn); color: #15191d; border-radius: 3px; }
 .side h3 { margin: 0; font-size: 13px; color: var(--ok); } .side.against h3 { color: var(--bad); }
 .arg { display: flex; gap: 10px; border-radius: 8px; } .arg > b { min-width: 18px; color: var(--hint); font-variant-numeric: tabular-nums; }
 .src { border: 0; background: none; color: var(--link); font-size: 13px; padding: 3px 0; cursor: pointer; align-self: flex-start; }
+
+.side.if h3, .side.problem h3 { color: var(--warn); } .exs summary { color: var(--link); font-size: 14px; cursor: pointer; padding: 6px 0; }
+.prop { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--sep); padding-top: 12px; border-radius: 8px; } .ptext { font-weight: 600; }
+.prop.hot { box-shadow: 0 0 0 2px var(--btn); }
+.onmap .k.if, .onmap .k.problem { background: var(--warn); } .onmap .k.example { background: var(--hint); } .onmap .k.pr { background: var(--prop); }
+.onmap b { font-weight: 600; } #talkStrip button.pr b { color: var(--prop); }
+:root { --prop: #8a5bd6; } @media (prefers-color-scheme: dark) { :root { --prop: #b794f4; } }
 
 .toast { position: fixed; left: 16px; right: 16px; bottom: calc(18px + env(safe-area-inset-bottom, 0)); background: var(--fg); color: var(--bg);
          border-radius: 12px; padding: 11px 14px; font-size: 14px; z-index: 20; box-shadow: 0 4px 16px rgba(0,0,0,.2); }

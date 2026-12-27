@@ -49,9 +49,10 @@ CREATE INDEX IF NOT EXISTS d_chat_p ON d_chat (dialog_id, pid, id);
 CREATE TABLE IF NOT EXISTS d_chat_els (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     dialog_id  INTEGER NOT NULL,
-    type       TEXT NOT NULL,                     -- position | argument | question
+    type       TEXT NOT NULL,                     -- position | argument | question | proposal
     parent_id  INTEGER,                           -- довод: к какому ответу, вопросу или другому доводу
-    side       TEXT,                              -- довод: for | against, у вопроса — about,
+    side       TEXT,                              -- довод: for | against | if (условие), у вопроса — about,
+                                                  -- у предложения ещё problem, под чем угодно — example,
                                                   -- к доводу: false | offpoint | doubt
     text       TEXT NOT NULL,
     active     INTEGER NOT NULL DEFAULT 1
@@ -62,8 +63,16 @@ CREATE TABLE IF NOT EXISTS d_chat_links (
     el_id      INTEGER NOT NULL,
     PRIMARY KEY (msg_id, el_id)
 );
+CREATE TABLE IF NOT EXISTS d_chat_off (       -- автор снял мысль с карты; может вернуть
+    msg_id     INTEGER NOT NULL,
+    el_id      INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, el_id)
+);
 """
 
+ON_POSITION = ("for", "against", "if", "example")
+ON_PROPOSAL = ("problem",) + ON_POSITION
+MAX_PLACES = 6
 PAGE = 80
 BATCH = 15
 MAX_POSITIONS = 12
@@ -74,12 +83,14 @@ TO_ARGUMENT = ("false", "offpoint", "doubt")     # основание невер
 _ver: dict[int, int] = {}
 _wake: dict[int, asyncio.Event] = {}
 _tasks: dict[int, asyncio.Task] = {}
+_locks: dict[int, asyncio.Lock] = {}     # раскладывает кто-то один
 _recent: dict[str, list[float]] = {}     # частота сообщений участника за минуту
 
 
 async def init():
     c = ddb._c()
     await c.executescript(SCHEMA)
+    fresh = not await ddb._one("SELECT 1 FROM d_chat_off LIMIT 1", ())
     have = {r["name"] for r in await ddb._all("PRAGMA table_info(d_chat)")}
     for col, kind in (("keep", "INTEGER NOT NULL DEFAULT 0"), ("quote", "TEXT NOT NULL DEFAULT ''"), ("about_el", "INTEGER")):
         if col not in have:
@@ -88,6 +99,12 @@ async def init():
     await stance.init()
     await cards.init()
     await journal.init()
+    if fresh:       # снятое до этой версии помнит только журнал
+        for r in await ddb._all("SELECT data FROM d_events WHERE kind='wrong'", ()):
+            x = json.loads(r["data"])
+            for e in x.get("els", []):
+                await ddb._run("INSERT OR IGNORE INTO d_chat_off (msg_id, el_id) SELECT ?, ? WHERE NOT EXISTS "
+                               "(SELECT 1 FROM d_chat_links WHERE msg_id=? AND el_id=?)", (x["msg"], e["id"], x["msg"], e["id"]))
 
 
 def _version(did: int) -> int:
@@ -143,7 +160,11 @@ async def build_map(did: int) -> dict:
     def out(e):
         return {"id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], []),
                 "convinced": st["convinced"].get(e["id"], 0), "side": e["side"],
-                "objections": [out(a) for a in under(e)] if e["type"] == "argument" else []}
+                "examples": [out(a) for a in under(e) if a["side"] == "example"],
+                "objections": [out(a) for a in under(e) if a["side"] in TO_ARGUMENT] if e["type"] == "argument" else []}
+
+    def sides(args, names):
+        return {s: sorted((out(a) for a in args if a["side"] == s), key=lambda a: -a["people"]) for s in names}
 
     def under(p):
         return [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and (msgs.get(a["id"]) or under(a))]
@@ -156,12 +177,15 @@ async def build_map(did: int) -> dict:
         left = [{"id": b, "n": n} for (a, b), n in st["moves"].items() if a == p["id"]]
         if not backers and not args and not left:
             continue
-        positions.append(dict(out(p), people=backers, came=came, left=left, reasons=st["reasons"].get(p["id"], []), **{
-            s: sorted((out(a) for a in args if a["side"] == s), key=lambda a: -a["people"]) for s in ("for", "against")}))
+        positions.append(dict(out(p), people=backers, came=came, left=left, reasons=st["reasons"].get(p["id"], []),
+                              **sides(args, ("for", "against", "if"))))
+    proposals = [dict(out(e), **sides(under(e), ("problem", "for", "against", "if")))
+                 for e in els if e["type"] == "proposal" and (msgs.get(e["id"]) or under(e))]
+    proposals.sort(key=lambda p: -p["people"])
     questions = [dict(out(e), about=[out(a) for a in under(e)])
                  for e in els if e["type"] == "question" and (msgs.get(e["id"]) or under(e))]
     n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden'", (did,))
-    return {"positions": positions, "questions": questions, "people": n["n"], "moved": sum(st["moves"].values())}
+    return {"positions": positions, "questions": questions, "proposals": proposals, "people": n["n"], "moved": sum(st["moves"].values())}
 
 
 async def _map_for(d: dict, pid: str) -> dict:
@@ -182,8 +206,12 @@ async def _state(did: int, pid: str, first: int) -> dict:
     for l in await ddb._all("SELECT l.msg_id, l.el_id FROM d_chat_links l JOIN d_chat m ON m.id=l.msg_id "
                             "WHERE m.dialog_id=? AND m.id>=? ORDER BY l.rowid", (did, first)):
         els.setdefault(l["msg_id"], []).append(l["el_id"])
+    off: dict[int, list] = {}      # снятое видит только сам автор
+    for l in await ddb._all("SELECT o.msg_id, e.id, e.text FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id JOIN d_chat_els e ON e.id=o.el_id "
+                            "WHERE m.dialog_id=? AND m.pid=? AND m.id>=? AND m.state<>'hidden' AND e.active=1 ORDER BY o.rowid", (did, pid, first)):
+        off.setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
     asks = await stance.asks(did, pid)
-    return {r["id"]: {"s": r["state"], "els": els.get(r["id"], []), **({"ask": asks[r["id"]]} if r["id"] in asks else {})}
+    return {r["id"]: {**({"off": off[r["id"]]} if r["id"] in off else {}), "s": r["state"], "els": els.get(r["id"], []), **({"ask": asks[r["id"]]} if r["id"] in asks else {})}
             for r in rows}
 
 
@@ -382,12 +410,34 @@ async def detach(dialog_id: int, request: Request, x_pass: str | None = Header(N
     was = [e for e in was if not isinstance(el, int) or e["id"] == el]
     if was:       # что именно ИИ понял не так
         await journal.event(dialog_id, p["pid"], "wrong", msg=mid, els=was)
+    for e in was:
+        await ddb._run("INSERT OR IGNORE INTO d_chat_off (msg_id, el_id) VALUES (?,?)", (mid, e["id"]))
     if isinstance(el, int):
         await ddb._run("DELETE FROM d_chat_links WHERE msg_id=? AND el_id=?", (mid, el))
     if isinstance(el, int) and await ddb._one("SELECT 1 FROM d_chat_links WHERE msg_id=? LIMIT 1", (mid,)):
         await stance.recheck(dialog_id, p["pid"], mid)
     else:
         await _off_map(m["id"], "detached")
+    bump(dialog_id)
+    return {"ok": True}
+
+
+@router.post("/api/d/{dialog_id}/chat/restore")
+async def restore(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """Вернуть на карту мысль, снятую кнопкой «Поняли не так»."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b = await dialog._body(request)
+    mid, el = b.get("id"), b.get("el")
+    ok = await ddb._one("SELECT 1 FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id JOIN d_chat_els e ON e.id=o.el_id WHERE o.msg_id=? "
+                        "AND o.el_id=? AND m.dialog_id=? AND m.pid=? AND m.state<>'hidden' AND e.active=1",
+                        (mid, el, dialog_id, p["pid"])) if type(mid) is int and type(el) is int else None
+    if not ok:
+        raise HTTPException(404, "Эту мысль уже не вернуть. Напишите её ещё раз.")
+    await ddb._run("DELETE FROM d_chat_off WHERE msg_id=? AND el_id=?", (mid, el))
+    await ddb._run("INSERT OR IGNORE INTO d_chat_links (msg_id, el_id) VALUES (?,?)", (mid, el))
+    await ddb._run("UPDATE d_chat SET state='linked' WHERE id=?", (mid,))
+    await stance.take(dialog_id, p["pid"], mid)
     bump(dialog_id)
     return {"ok": True}
 
@@ -495,12 +545,48 @@ async def _work(did: int):
 
 async def map_pass(did: int) -> bool:
     """Разложить очередную порцию. False — раскладывать нечего."""
-    new = await ddb._all("SELECT * FROM d_chat WHERE dialog_id=? AND state='pending' ORDER BY id LIMIT ?", (did, BATCH))
-    if not new:
-        return False
+    async with _locks.setdefault(did, asyncio.Lock()):
+        new = await ddb._all("SELECT * FROM d_chat WHERE dialog_id=? AND state='pending' ORDER BY id LIMIT ?", (did, BATCH))
+        if not new:
+            return False
+        await _place(did, new)
+        return True
+
+
+async def _orphans(did: int, mids: list[int]) -> set[int]:
+    """Что опустеет, если убрать с карты эти сообщения. Позиции людей, подписи и ответы других держат мысль на месте."""
+    q = ",".join("?" * len(mids))
+    keep = {r["id"] for r in await ddb._all(
+        f"SELECT l.el_id AS id FROM d_chat_links l JOIN d_chat m ON m.id=l.msg_id WHERE m.dialog_id=? AND m.id NOT IN ({q}) "
+        "UNION SELECT el_id FROM d_chat_agree WHERE dialog_id=? UNION SELECT el_id FROM d_chat_stance WHERE dialog_id=? "
+        "UNION SELECT first_el FROM d_chat_stance WHERE dialog_id=? UNION SELECT from_el FROM d_chat_shift WHERE dialog_id=? "
+        "UNION SELECT to_el FROM d_chat_shift WHERE dialog_id=? UNION SELECT convinced FROM d_chat_shift WHERE dialog_id=? "
+        "UNION SELECT o.el_id FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id WHERE m.dialog_id=?", (did, *mids) + (did,) * 7)}
+    up = {e["id"]: e["parent_id"] for e in await ddb._all("SELECT id, parent_id FROM d_chat_els WHERE dialog_id=? AND active=1", (did,))}
+    for i in list(keep):
+        while up.get(i) and up[i] not in keep:
+            i = up[i]
+            keep.add(i)
+    return set(up) - keep
+
+
+async def resort(did: int, mid: int | None = None) -> int:
+    """Разложить уже разобранные сообщения заново, по нынешним правилам. Тексты, позиции людей, их подписи
+    и снятое автором не меняются, лишних вопросов и карточек никто не получает. ИИ не ответил — карта прежняя."""
+    async with _locks.setdefault(did, asyncio.Lock()):
+        rows = await ddb._all("SELECT * FROM d_chat WHERE dialog_id=? AND state IN ('linked','ignored') ORDER BY id", (did,))
+        rows = [m for m in rows if mid is None or m["id"] == mid]
+        for i in range(0, len(rows), BATCH):
+            await _place(did, rows[i:i + BATCH], again=True)
+        return len(rows)
+
+
+async def _place(did: int, new: list[dict], again: bool = False):
+    mids = [m["id"] for m in new]
+    empty = await _orphans(did, mids) if again else set()
     journal.FOR.set((did, tuple(m["pid"] for m in new)))
     d = await ddb.get_dialog(did)
-    els = {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,))}
+    els = {e["id"]: e for e in await ddb._all("SELECT * FROM d_chat_els WHERE dialog_id=? AND active=1 ORDER BY id", (did,)) if e["id"] not in empty}
     alias: dict[str, str] = {}
 
     def who(pid):
@@ -514,7 +600,7 @@ async def map_pass(did: int) -> bool:
         if m["parent_id"]:
             r = await ddb._one("SELECT id, pid, text FROM d_chat WHERE id=?", (m["parent_id"],))
             on = await ddb._all("SELECT el_id FROM d_chat_links WHERE msg_id=?", (m["parent_id"],))
-            reply = {"id": r["id"], "who": who(r["pid"]), "text": r["text"][:400], "elements": [x["el_id"] for x in on],
+            reply = {"id": r["id"], "who": who(r["pid"]), "text": r["text"][:400], "elements": [x["el_id"] for x in on if x["el_id"] in els],
                      **({"quote": m["quote"]} if m["quote"] else {}),
                      **({"about": m["about_el"]} if m["about_el"] in els else {})}
         st = await stance.of(did, m["pid"])
@@ -524,17 +610,24 @@ async def map_pass(did: int) -> bool:
         "question": d["question"],
         "map": [{"id": e["id"], "type": e["type"], "text": e["text"],
                  **({} if e["type"] != "argument" else {"question": e["parent_id"]} if e["side"] == "about" else
-                    {"argument": e["parent_id"], "side": e["side"]} if e["side"] in TO_ARGUMENT else
-                    {"position": e["parent_id"], "side": e["side"]})}
+                    {} if e["parent_id"] not in els else
+                    {els[e["parent_id"]]["type"]: e["parent_id"], "side": e["side"]})}
                 for e in els.values()],
         "context": [{"who": who(m["pid"]), "text": m["text"][:300]} for m in reversed(before)],
         "new": items})
-    await _apply(did, els, new, data)
+    if again:
+        q = ",".join("?" * len(mids))
+        if not isinstance(data.get("messages"), list) or not data["messages"]:
+            raise ValueError("ИИ вернул пустой ответ")
+        await ddb._run(f"DELETE FROM d_chat_links WHERE msg_id IN (SELECT id FROM d_chat WHERE id IN ({q}) AND state IN ('linked','ignored'))", mids)
+        await ddb._run(f"UPDATE d_chat SET state='pending' WHERE id IN ({q}) AND state IN ('linked','ignored')", mids)
+        for i in empty & await _orphans(did, mids):
+            await ddb._run("UPDATE d_chat_els SET active=0 WHERE id=?", (i,))
+    await _apply(did, els, new, data, again)
     bump(did)
-    return True
 
 
-async def _apply(did: int, els: dict, new: list[dict], data: dict):
+async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool = False):
     refs: dict[str, int] = {}
 
     def el(x, type_=None):
@@ -560,7 +653,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
     done = []
     for it in data.get("messages") if isinstance(data.get("messages"), list) else []:
         if isinstance(it, dict) and isinstance(it.get("id"), int) and isinstance(it.get("places"), list):
-            places[it["id"]] = [x for x in it["places"] if isinstance(x, dict)][:4]
+            places[it["id"]] = [x for x in it["places"] if isinstance(x, dict)][:MAX_PLACES]
             picks[it["id"]] = [x for x in it["clashes"] if isinstance(x, dict)][:3] if isinstance(it.get("clashes"), list) else []
             asks[it["id"]] = it.get("question")
     for m in new:
@@ -575,16 +668,20 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
                     eid = await add("position", x.get("text"))
             elif kind == "argument":
                 p, q = el(x.get("position"), "position"), el(x.get("question"), "question")
-                a = el(x.get("argument"), "argument")
-                if a and not p and not q:
+                a, pr = el(x.get("argument"), "argument"), el(x.get("proposal"), "proposal")
+                if pr and x.get("side") in ON_PROPOSAL:
+                    eid = await add("argument", x.get("text"), pr["id"], x["side"])
+                elif a and not p and not q:
                     eid = await add("argument", x.get("text"), a["id"],
-                                    x["side"] if x.get("side") in TO_ARGUMENT else "doubt")
+                                    x["side"] if x.get("side") in TO_ARGUMENT + ("example",) else "doubt")
                 elif q and not p:
                     eid = await add("argument", x.get("text"), q["id"], "about")
-                elif p and x.get("side") in ("for", "against"):
+                elif p and x.get("side") in ON_POSITION:
                     eid = await add("argument", x.get("text"), p["id"], x["side"])
             elif kind == "question":
                 eid = await add("question", x.get("text"))
+            elif kind == "proposal":
+                eid = await add("proposal", x.get("text"))
             if eid:
                 if isinstance(x.get("ref"), str):
                     refs[x["ref"]] = eid
@@ -596,12 +693,14 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         cur = await ddb._one("SELECT state FROM d_chat WHERE id=?", (m["id"],))
         if cur["state"] != "pending":
             continue
+        off = {r["el_id"] for r in await ddb._all("SELECT el_id FROM d_chat_off WHERE msg_id=?", (m["id"],))}
+        got = [i for i in got if i not in off]      # автор уже сказал, что это не его мысль
         for eid in got:
             await ddb._run("INSERT OR IGNORE INTO d_chat_links (msg_id, el_id) VALUES (?,?)", (m["id"], eid))
         await ddb._run("UPDATE d_chat SET state=? WHERE id=?", ("linked" if got else "ignored", m["id"]))
-        if got and not m["keep"]:
+        if got and not m["keep"] and not (again and await stance.of(did, m["pid"])):
             await stance.take(did, m["pid"], m["id"])
-        if got:
+        if got and not again:
             done.append(m)
     for mid, xs in picks.items():
         found = []
@@ -619,6 +718,8 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
         await ddb._run("INSERT OR IGNORE INTO d_chat_links (msg_id, el_id) SELECT msg_id, ? FROM d_chat_links WHERE el_id=?",
                        (b["id"], a["id"]))
         await ddb._run("DELETE FROM d_chat_links WHERE el_id=?", (a["id"],))
+        await ddb._run("UPDATE OR IGNORE d_chat_off SET el_id=? WHERE el_id=?", (b["id"], a["id"]))
+        await ddb._run("DELETE FROM d_chat_off WHERE el_id=?", (a["id"],))
         await ddb._run("UPDATE d_chat_els SET parent_id=? WHERE parent_id=?", (b["id"], a["id"]))
         await ddb._run("UPDATE d_chat_els SET active=0 WHERE id=?", (a["id"],))
         await stance.merged(did, a["id"], b["id"])
@@ -638,4 +739,4 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict):
 async def stop():
     for t in _tasks.values():
         t.cancel()
-    _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()
+    _locks.clear(); _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()

@@ -40,6 +40,7 @@ log = logging.getLogger("noo.dialog")
 router = APIRouter()
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
+_bg: set = set()                  # долгие команды организатора
 _closing: set[int] = set()        # обсуждения, у которых сейчас закрывается раунд
 _keys: dict[int, int] = {}        # модули ключей, чтобы не читать базу на каждый запрос
 
@@ -619,6 +620,7 @@ ADMIN_HELP = """Команды организатора:
 /finish N — закрыть последний раунд и завершить обсуждение
 /dialogs — список обсуждений
 /report N — отчёт о тесте: где отваливались, где ошибся ИИ, сбои, сообщения и деньги по людям
+/resort N [№] — разложить сообщения по карте заново: все или одно
 /export N — все разговоры и ответы файлом (только на время теста)
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
@@ -661,7 +663,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "dhelp", "voicetest"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "intro", "round", "finish", "dialogs", "export", "report", "resort", "dhelp", "voicetest"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -676,6 +678,28 @@ class _Usage(Exception):
 
 def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+async def _report(send, bot, chat_id, d, caption):
+    from . import report
+    page = (await report.build(d)).encode()
+    if hasattr(bot, "send_document"):
+        await bot.send_document(chat_id, f"report-{d['id']}.html", page, caption=caption, mime="text/html")
+    else:
+        await send(chat_id, "Выгрузка файлом недоступна.")
+
+
+async def _resort(send, bot, chat_id, d, only):
+    from . import chat
+    try:
+        n = await chat.resort(d["id"], only)
+        if n:
+            await _report(send, bot, chat_id, d, f"Разложено заново: {n}. Куда легло каждое сообщение, видно в разделе «Весь чат и как его понял ИИ».")
+        else:
+            await send(chat_id, "Нечего раскладывать: такого сообщения на карте нет.")
+    except Exception as e:
+        log.warning("разложить заново не вышло", exc_info=True)
+        await send(chat_id, f"Не вышло: ИИ не ответил ({type(e).__name__}). Карта осталась прежней, попробуйте ещё раз.")
 
 
 async def _num_dialog(arg: str) -> tuple[dict, str]:
@@ -758,13 +782,16 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
         elif cmd in ("round", "finish"):
             await send(chat_id, f"Закрываю раунд {d['round']} обсуждения {d['id']}. Это займёт до пары минут.")
             asyncio.create_task(_close_and_report(d["id"], cmd == "finish", chat_id, send))
-        elif cmd == "report":
-            from . import report
-            page = (await report.build(d)).encode()
-            if hasattr(bot, "send_document"):
-                await bot.send_document(chat_id, f"report-{d['id']}.html", page, caption="Отчёт о тесте. Откройте файл в браузере. Только для команды.", mime="text/html")
+        elif cmd == "resort":
+            only = int(rest) if rest.isdigit() else None
+            if d["mode"] != "chat" or not facil.enabled():
+                await send(chat_id, "Раскладывать нечего.")
             else:
-                await send(chat_id, "Выгрузка файлом недоступна.")
+                await send(chat_id, "Раскладываю заново. Пришлю отчёт, когда закончу.")
+                t = asyncio.create_task(_resort(send, bot, chat_id, d, only))
+                _bg.add(t); t.add_done_callback(_bg.discard)
+        elif cmd == "report":
+            await _report(send, bot, chat_id, d, "Отчёт о тесте. Откройте файл в браузере. Только для команды.")
         elif cmd == "export":
             from . import chat
             data = json.dumps(dict(await ddb.export(d["id"]), chat=await chat.export(d["id"])), ensure_ascii=False, indent=1).encode()

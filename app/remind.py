@@ -62,11 +62,12 @@ async def digest(did: int, now: float) -> str | None:
     fresh = await ddb._all("SELECT e.type, MIN(m.hour) AS h FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id "
                            "JOIN d_chat m ON m.id=l.msg_id WHERE e.dialog_id=? AND e.active=1 GROUP BY e.id HAVING h>?",
                            (did, int(now) // 3600 - 24))
-    c = {t: sum(r["type"] == t for r in fresh) for t in ("position", "argument", "question")}
+    c = {t: sum(r["type"] == t for r in fresh) for t in ("position", "argument", "question", "proposal")}
     if not any(c.values()):
         return None
     out = [_n(c["position"], "новая позиция", "новые позиции", "новых позиций") if c["position"] else "",
            _n(c["argument"], "новый довод", "новых довода", "новых доводов") if c["argument"] else "",
+           _n(c["proposal"], "новое предложение", "новых предложения", "новых предложений") if c["proposal"] else "",
            _n(c["question"], "новый вопрос", "новых вопроса", "новых вопросов") if c["question"] else ""]
     left = (await ddb._one("SELECT COUNT(*) AS n FROM d_chat_els q WHERE q.dialog_id=? AND q.type='question' AND q.active=1 "
                            "AND EXISTS (SELECT 1 FROM d_chat_links l WHERE l.el_id=q.id) AND NOT EXISTS (SELECT 1 FROM d_chat_els a "

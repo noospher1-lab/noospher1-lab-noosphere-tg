@@ -87,8 +87,13 @@ class Board:
             up = self.els.get(e["parent_id"])
             if not up:
                 return None
-            if e["side"] in ("for", "against"):
-                return up["id"], sign if e["side"] == "for" else -sign
+            if up["type"] == "proposal" or e["side"] == "if":
+                return None             # спор о предложении и условие позицию по вопросу не задевают
+            if up["type"] == "position":
+                return up["id"], -sign if e["side"] == "against" else sign
+            if e["side"] == "example":
+                e = up
+                continue
             if e["side"] not in OBJECTIONS:
                 return None
             sign, e = -sign, up
@@ -102,6 +107,10 @@ class Board:
         """Доводы самого человека за то, что он думает."""
         return [i for i, e in self.els.items() if e["type"] == "argument" and self.pid in self.people(i)
                 and self.leaning(e) and not self.opposes(e)] if self.mine else []
+
+    def explained(self) -> bool:
+        return bool(self.reasons()) or any(e["parent_id"] == self.mine and e["side"] == "if" and self.pid in self.people(i)
+                                           for i, e in self.els.items())
 
     def struck(self, eid: int) -> int | None:
         """В какой довод человека бьёт этот чужой довод."""
@@ -130,7 +139,7 @@ class Board:
         if e["type"] == "question":
             told = any(self.pid in self.people(a["id"]) for a in self.els.values() if a["parent_id"] == eid)
             return None if told else "question"
-        return "against" if self.opposes(e) and not self.answers(eid) else None
+        return "against" if e["side"] != "example" and self.opposes(e) and not self.answers(eid) else None
 
     def moves(self, e: dict) -> list[int]:
         """Куда человек может перейти, если согласился с доводом целиком."""
@@ -171,7 +180,7 @@ async def clashes(b: Board) -> list[int]:
 
 async def _why(b: Board, at: int | None) -> bool:
     """Позиция есть, а причины нет. Передумавшего о причине уже спросили в другом месте."""
-    if not b.mine or b.reasons() or not at or await ddb._one(
+    if not b.mine or b.explained() or not at or await ddb._one(
             "SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND to_el=? AND status='yes' LIMIT 1", (b.did, b.pid, b.mine)):
         return False
     return await _add(b.did, b.pid, "why", el=b.mine, at=at)
@@ -209,10 +218,10 @@ async def on_open(did: int, pid: str) -> None:
 
 async def replied(did: int, m: dict) -> None:
     """Сообщение встало на карту: сказать об этом тем, кому оно отвечает."""
-    got = [e for e in await ddb._all("SELECT e.* FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id WHERE l.msg_id=? ORDER BY l.rowid", (m["id"],))]
+    got = [e for e in await ddb._all("SELECT e.*, u.type AS up FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id LEFT JOIN d_chat_els u ON u.id=e.parent_id WHERE l.msg_id=? ORDER BY l.rowid", (m["id"],))]
     to: dict[str, int | None] = {}
     for e in got:
-        if e["side"] in OBJECTIONS or e["side"] == "about":
+        if e["side"] in OBJECTIONS or e["side"] == "about" or e["up"] == "proposal" and e["side"] in ("against", "if"):
             for l in await ddb._all("SELECT DISTINCT c.pid FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id WHERE l.el_id=?", (e["parent_id"],)):
                 to.setdefault(l["pid"], e["id"])
     if m["parent_id"]:
@@ -248,7 +257,7 @@ async def _view(b: Board, r: dict) -> dict | None:
             e = None
     elif r["kind"] == "why":
         src = next((l for l in reversed(b.links.get(r["el_id"], ())) if l["pid"] == b.pid), None)
-        if not e or b.mine != e["id"] or b.reasons():
+        if not e or b.mine != e["id"] or b.explained():
             return None
     else:
         src = b.source(r["el_id"]) if e else None

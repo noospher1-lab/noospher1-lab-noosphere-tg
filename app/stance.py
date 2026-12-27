@@ -51,10 +51,11 @@ async def of(did: int, pid: str) -> dict | None:
 
 async def _supports(mid: int) -> list[int]:
     """Какие позиции поддерживает сообщение: названные прямо, потом те, за которые приведён довод."""
-    rows = await ddb._all("SELECT e.id, e.type, e.parent_id, e.side FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id "
+    rows = await ddb._all("SELECT e.id, e.type, e.parent_id, e.side, u.type AS up FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id "
+                          "LEFT JOIN d_chat_els u ON u.id=e.parent_id "
                           "WHERE l.msg_id=? AND e.active=1 ORDER BY l.rowid", (mid,))
     out = [r["id"] for r in rows if r["type"] == "position"]
-    return out + [r["parent_id"] for r in rows if r["side"] == "for" and r["parent_id"] not in out]
+    return out + [r["parent_id"] for r in rows if r["side"] == "for" and r["up"] == "position" and r["parent_id"] not in out]
 
 
 async def take(did: int, pid: str, mid: int):
