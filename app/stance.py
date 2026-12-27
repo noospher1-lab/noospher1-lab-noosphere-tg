@@ -5,6 +5,8 @@
   сообщением появляется вопрос, который видит только он: «Вы передумали?».
 - «Да» переносит его, прежняя позиция остаётся в истории. Причину можно назвать или нет;
   на карту она попадает, только если человек сам это разрешил, и без ника.
+- «Не определился» — тоже ответ, его видно на карте отдельно. Кто потом выбрал сторону, переходит
+  туда без вопроса «вы передумали?»: менять было нечего.
 - «Нет» — сообщение остаётся доводом, позиция прежняя.
 """
 
@@ -29,7 +31,7 @@ CREATE TABLE IF NOT EXISTS d_chat_shift (
     reason     TEXT NOT NULL DEFAULT '',
     public     INTEGER NOT NULL DEFAULT 0,
     convinced  INTEGER,                       -- довод, который переубедил
-    done       INTEGER NOT NULL DEFAULT 0     -- на вопрос «почему» ответил или пропустил
+    done       INTEGER NOT NULL DEFAULT 0     -- на вопрос «почему» ответил или пропустил; 2 — определился сам, не спрашивали
 );
 CREATE INDEX IF NOT EXISTS d_chat_shift_d ON d_chat_shift (dialog_id, pid);
 """
@@ -58,6 +60,10 @@ async def _supports(mid: int) -> list[int]:
     return out + [r["parent_id"] for r in rows if r["side"] == "for" and r["up"] == "position" and r["parent_id"] not in out]
 
 
+async def undecided(eid: int) -> bool:
+    return bool(await ddb._one("SELECT 1 FROM d_chat_els WHERE id=? AND type='position' AND side='none'", (eid,)))
+
+
 async def take(did: int, pid: str, mid: int):
     """Учесть разложенное сообщение: поставить первую позицию или спросить, не передумал ли человек."""
     ps = await _supports(mid)
@@ -68,6 +74,11 @@ async def take(did: int, pid: str, mid: int):
         await ddb._run("INSERT INTO d_chat_stance (dialog_id, pid, first_el, el_id) VALUES (?,?,?,?)", (did, pid, ps[0], ps[0]))
         return
     if st["el_id"] in ps:
+        return
+    if await undecided(st["el_id"]):
+        await ddb._run("INSERT INTO d_chat_shift (dialog_id, pid, msg_id, from_el, to_el, status, done) VALUES (?,?,?,?,?,'yes',2)",
+                       (did, pid, mid, st["el_id"], ps[0]))
+        await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (ps[0], did, pid))
         return
     ask = await ddb._one("SELECT * FROM d_chat_shift WHERE dialog_id=? AND pid=? AND status='ask'", (did, pid))
     if ask and ask["to_el"] == ps[0]:
@@ -125,6 +136,11 @@ async def recheck(did: int, pid: str, mid: int):
         await ddb._run("DELETE FROM d_chat_shift WHERE id=?", (ask["id"],))
         ask = None
     st = await of(did, pid)
+    own = await ddb._one("SELECT * FROM d_chat_shift WHERE dialog_id=? AND pid=? AND msg_id=? AND status='yes' AND done=2 ORDER BY id DESC LIMIT 1", (did, pid, mid))
+    if st and own and own["to_el"] == st["el_id"] and own["to_el"] not in ps:       # определился этим сообщением, а его поняли не так
+        await ddb._run("DELETE FROM d_chat_shift WHERE id=?", (own["id"],))
+        await ddb._run("UPDATE d_chat_stance SET el_id=? WHERE dialog_id=? AND pid=?", (own["from_el"], did, pid))
+        return
     if not st or await ddb._one("SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND status='yes' LIMIT 1", (did, pid)):
         return
     for m in await ddb._all("SELECT id FROM d_chat WHERE dialog_id=? AND pid=? AND state='linked'", (did, pid)):

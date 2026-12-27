@@ -278,24 +278,47 @@ async function onRecStop() {
 
 // --- навигация -------------------------------------------------------------------
 
-const ROOT = new Set(["home", "welcome"]);
+const ROOT = new Set(["home", "welcome", "talk", "offline"]);
+const SHEETS = new Set(["talkmap", "waits", "menu"]);       // выезжают поверх чата, чат под ними остаётся на месте
+const chatMode = () => !!S.info && S.info.mode === "chat";
 
 function show(name) {
   if (Rec.media) stopRec();
-  const inChat = ["talk", "talkmap", "waits"];
-  if (inChat.includes(S.screen) && !inChat.includes(name)) Talk.leave();
-  document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name; });
+  const inChat = x => x === "talk" || SHEETS.has(x), sheet = SHEETS.has(name);
+  if (inChat(S.screen) && !inChat(name)) Talk.leave();
+  document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name && !(sheet && s.id === "talk"); });
+  $("shade").hidden = !sheet; $("talk").inert = $("top").inert = sheet;
   S.screen = name;
   $("top").hidden = !S.me;
   $("mapBtn").hidden = !S.me || name === "map" || S.info.mode === "chat" || !S.me.published.length;
-  if (tg) { ROOT.has(name) ? tg.BackButton.hide() : tg.BackButton.show(); }
+  $("menuBtn").hidden = !chatMode() || !inChat(name);
+  const root = ROOT.has(name) || chatMode() && S.gate && (name === "chat" || name === "first" && !S.history.length);
+  if (tg) { root ? tg.BackButton.hide() : tg.BackButton.show(); }
   const sc = $(name); if (sc && name !== "chat") sc.scrollTop = 0;
   fit();
 }
 
+/** Лист закрывается, если потянуть его вниз: за шапку всегда, за остальное — когда прокручен до начала. */
+function pullDown(box) {
+  let y0 = null, dy = 0, own = false;
+  box.addEventListener("touchstart", e => {
+    own = !!e.target.closest(".sheethead");
+    y0 = e.touches.length === 1 && (own || box.scrollTop <= 0) ? e.touches[0].clientY : null; dy = 0;
+  }, { passive: true });
+  box.addEventListener("touchmove", e => {
+    if (y0 === null) return;
+    dy = e.touches[0].clientY - y0;
+    if (dy < 0 && !own) { y0 = null; dy = 0; box.style.transform = ""; return; }
+    if (dy > 8) { e.preventDefault(); box.style.transform = `translateY(${dy}px)`; }
+  }, { passive: false });
+  const end = () => { const far = y0 !== null && dy > 110; y0 = null; box.style.transform = ""; if (far) show("talk"); };
+  box.addEventListener("touchend", end); box.addEventListener("touchcancel", () => { dy = 0; end(); });
+}
+
 function back() {
   if (S.screen === "summary") show("chat");
-  else if (S.screen === "talkmap" || S.screen === "waits") show("talk");
+  else if (SHEETS.has(S.screen)) show("talk");
+  else if (chatMode() && S.me) Talk.open();
   else if (S.screen === "backup") { loadHome(); }
   else loadHome();
 }
@@ -348,6 +371,7 @@ async function restore() {
 // --- главная ---------------------------------------------------------------------
 
 async function loadHome() {
+  if (chatMode() && S.me) { Talk.open(); return; }
   busy("Загрузка…");
   try { S.me = await api("/me"); }
   finally { busy(""); }
@@ -386,6 +410,7 @@ function renderHome() {
   $("roundBadge").hidden = false;
   $("roundBadge").hidden = chat && m.status !== "closed";
   $("roundBadge").textContent = m.status === "closed" ? "завершено" : `раунд ${m.round}`;
+  if (chat) return;             // здесь главный экран — сам чат
   const head = $("homeHead"); head.replaceChildren();
   head.append(el("p", { class: "question" }, S.info.question));
   if (m.status === "closed")
@@ -749,7 +774,13 @@ function wire() {
     catch (e) { toast("Не удалось скопировать. Выделите код и скопируйте вручную."); }
   };
   $("backupDone").onclick = () => (S.me ? loadHome() : enter()).catch(e => toast(e.message));
-  $("openTalk").onclick = Talk.open;
+  $("openTalk").onclick = $("offlineAgain").onclick = Talk.open;
+  $("menuBtn").onclick = () => show("menu"); $("menuAi").onclick = openChat;
+  $("menuBackup").onclick = () => { $("backupCode").textContent = S.pass; show("backup"); };
+  $("shade").onclick = () => show("talk");
+  document.querySelectorAll(".sheetx").forEach(b => { b.onclick = () => show("talk"); });
+  document.querySelectorAll(".sheet").forEach(pullDown);
+  addEventListener("keydown", e => { if (e.key === "Escape" && SHEETS.has(S.screen)) show("talk"); });
   Talk.wire();
   $("showBackup").onclick = () => { $("backupCode").textContent = S.pass; show("backup"); };
   $("mapBtn").onclick = () => openMap(S.me.published[S.me.published.length - 1]);

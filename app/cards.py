@@ -6,6 +6,8 @@
   Сервер проверяет: свой довод человек действительно говорил, чужой против его позиции,
   его сторона на него ещё не ответила, раньше его не приносили.
 - Человек назвал позицию без причины — спорить не с чем. Его один раз лично спрашивают «почему?».
+- Кто не определился, у того один раз спрашивают, что нужно узнать, чтобы решить; ответ встаёт на карту
+  открытым вопросом. Доводы ему приносят парой, по самому сильному с каждой стороны: один склонял бы.
 - Открытый вопрос приносят тому, кто, судя по его словам, может ответить.
 - Карточку видит только он. Ответ уходит в общий чат ответом живому автору довода, а тому
   приходит карточка «вам ответили». Сам ИИ не спорит.
@@ -49,7 +51,8 @@ async def init():
     # карточки прежних версий, где просто стояли рядом две позиции: без ответа убираем, довод сможет прийти по делу
     await ddb._c().execute("DELETE FROM d_chat_cards WHERE kind='against' AND at_msg IS NOT NULL AND status IN ('new','later') "
                            "AND NOT EXISTS (SELECT 1 FROM d_chat_clash x WHERE x.dialog_id=d_chat_cards.dialog_id "
-                           "AND d_chat_cards.el_id IN (x.a, x.b))")
+                           "AND d_chat_cards.el_id IN (x.a, x.b)) AND NOT EXISTS (SELECT 1 FROM d_chat_stance s JOIN d_chat_els e ON e.id=s.el_id "
+                           "WHERE s.dialog_id=d_chat_cards.dialog_id AND s.pid=d_chat_cards.pid AND e.side='none')")
     await ddb._c().commit()
 
 
@@ -75,6 +78,7 @@ class Board:
             b.clash.setdefault(x["b"], []).append(x["a"])
         st = await stance.of(did, pid)
         b.mine = st["el_id"] if st else None
+        b.lost = bool(b.mine) and b.els.get(b.mine, {}).get("side") == "none"      # пока не определился
         return b
 
     def people(self, eid: int) -> set:
@@ -109,6 +113,8 @@ class Board:
                 and self.leaning(e) and not self.opposes(e)] if self.mine else []
 
     def explained(self) -> bool:
+        if self.lost and any(e["type"] == "question" and self.pid in self.people(i) for i, e in self.els.items()):
+            return True
         return bool(self.reasons()) or any(e["parent_id"] == self.mine and e["side"] == "if" and self.pid in self.people(i)
                                            for i, e in self.els.items())
 
@@ -181,9 +187,21 @@ async def clashes(b: Board) -> list[int]:
 async def _why(b: Board, at: int | None) -> bool:
     """Позиция есть, а причины нет. Передумавшего о причине уже спросили в другом месте."""
     if not b.mine or b.explained() or not at or await ddb._one(
-            "SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND to_el=? AND status='yes' LIMIT 1", (b.did, b.pid, b.mine)):
+            "SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND to_el=? AND status='yes' AND done<2 LIMIT 1", (b.did, b.pid, b.mine)):
         return False
     return await _add(b.did, b.pid, "why", el=b.mine, at=at)
+
+
+async def _both(b: Board, at: int | None) -> None:
+    """Не определившемуся: по самому сильному доводу за две главные позиции, сразу оба."""
+    if not at or await ddb._one("SELECT 1 FROM d_chat_cards WHERE dialog_id=? AND pid=? AND kind='against' AND status IN ('new','later') LIMIT 1", (b.did, b.pid)):
+        return
+    best: dict[int, int] = {}
+    for i in await candidates(b):           # уже по числу людей
+        best.setdefault(b.leaning(b.els[i])[0], i)
+    if len(best) > 1:
+        for i in list(best.values())[:2]:
+            await _add(b.did, b.pid, "against", el=i, at=at)
 
 
 async def clash(did: int, a: int, b: int) -> None:
@@ -193,6 +211,10 @@ async def clash(did: int, a: int, b: int) -> None:
 async def bring(did: int, pid: str, mid: int, picks: list, question=None) -> None:
     """После разложенного сообщения: не больше одной карточки. picks — чужие доводы, самый прямой спор первым."""
     b = await Board.load(did, pid)
+    if b.lost:
+        await _both(b, mid)
+        await _why(b, mid)          # последней: под сообщением видна она
+        return
     here = {i for i, ls in b.links.items() if any(l["id"] == mid for l in ls)}
     found = [i for i in await clashes(b) if i in picks or b.struck(i) in here]
     found.sort(key=lambda i: picks.index(i) if i in picks else len(picks))
@@ -209,6 +231,10 @@ async def on_open(did: int, pid: str) -> None:
     if await ddb._one("SELECT 1 FROM d_chat_shift WHERE dialog_id=? AND pid=? AND status='ask' LIMIT 1", (did, pid)):
         return
     b = await Board.load(did, pid)
+    if b.lost:
+        await _both(b, b.said(b.mine))
+        await _why(b, b.said(b.mine))          # последней: под сообщением видна она
+        return
     found = await clashes(b)
     if found:
         await _add(did, pid, "against", el=found[0], at=b.said(b.struck(found[0])))
@@ -261,12 +287,13 @@ async def _view(b: Board, r: dict) -> dict | None:
             return None
     else:
         src = b.source(r["el_id"]) if e else None
-        if e and e["type"] == "argument" and (not b.opposes(e) or r["at_msg"] and not b.struck(e["id"])):
+        if e and e["type"] == "argument" and (not b.opposes(e) or r["at_msg"] and not b.lost and not b.struck(e["id"])):
             return None
     if not src:
         return None
     argue = bool(e) and e["type"] == "argument" and bool(b.leaning(e))
-    return {"id": r["id"], "kind": r["kind"], "status": r["status"], "at": r["at_msg"], "el": e["id"] if e else None,
+    return {"id": r["id"], "kind": r["kind"], **({"lost": True} if b.lost else {}),
+            **({"side": b.els[b.leaning(e)[0]]["text"]} if b.lost and r["kind"] == "against" else {}), "status": r["status"], "at": r["at_msg"], "el": e["id"] if e else None,
             "text": e["text"] if e else "", "yours": b.els[b.struck(e["id"])]["text"] if r["kind"] == "against" and b.struck(e["id"]) else "", "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]},
             "answers": b.answers(e["id"])[:5] if e and r["kind"] in ("against", "question") else [], "agree": argue,
             "moves": [{"id": i, "text": b.els[i]["text"]} for i in b.moves(e)] if argue else []}
@@ -293,14 +320,18 @@ async def agree(did: int, pid: str, card: dict, to) -> bool:
     return True
 
 
-async def more(did: int, pid: str) -> list[dict]:
+async def more(did: int, pid: str) -> dict:
     b = await Board.load(did, pid)
-    return [{"el": i, "text": b.els[i]["text"], "people": len(b.people(i)), "nick": b.source(i)["nick"]} for i in await candidates(b)]
+    return {"undecided": b.lost, "more": [{"el": i, "text": b.els[i]["text"], "people": len(b.people(i)), "nick": b.source(i)["nick"]} for i in await candidates(b)]}
 
 
-async def take(did: int, pid: str, el) -> bool:
+async def take(did: int, pid: str, el) -> dict | None:
+    """Человек сам решил ответить на довод из списка."""
     b = await Board.load(did, pid)
-    return type(el) is int and el in await candidates(b) and await _add(did, pid, "against", el=el)
+    if type(el) is not int or el not in await candidates(b) or not await _add(did, pid, "against", el=el):
+        return None
+    r = await ddb._one("SELECT * FROM d_chat_cards WHERE dialog_id=? AND pid=? AND el_id=? AND kind<>'reply'", (did, pid, el))
+    return await _view(b, r)
 
 
 async def merged(did: int, a: int, b: int) -> None:

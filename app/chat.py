@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS d_chat_off (       -- автор снял мысль 
 
 ON_POSITION = ("for", "against", "if", "example")
 ON_PROPOSAL = ("problem",) + ON_POSITION
+UNDECIDED = "Пока не определился"
 MAX_PLACES = 6
 RETRY_MAX = 300
 PAGE = 80
@@ -182,7 +183,7 @@ async def build_map(did: int) -> dict:
         left = [{"id": b, "n": n} for (a, b), n in st["moves"].items() if a == p["id"]]
         if not backers and not args and not left:
             continue
-        positions.append(dict(out(p), people=backers, came=came, left=left, reasons=st["reasons"].get(p["id"], []),
+        positions.append(dict(out(p), people=backers, came=came, left=left, undecided=p["side"] == "none", reasons=st["reasons"].get(p["id"], []),
                               **sides(args, ("for", "against", "if"))))
     proposals = [dict(out(e), **sides(under(e), ("problem", "for", "against", "if")))
                  for e in els if e["type"] == "proposal" and (msgs.get(e["id"]) or under(e))]
@@ -190,7 +191,8 @@ async def build_map(did: int) -> dict:
     questions = [dict(out(e), about=[out(a) for a in under(e)])
                  for e in els if e["type"] == "question" and (msgs.get(e["id"]) or under(e))]
     n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden'", (did,))
-    return {"positions": positions, "questions": questions, "proposals": proposals, "people": n["n"], "moved": sum(st["moves"].values())}
+    return {"positions": positions, "questions": questions, "proposals": proposals, "people": n["n"],
+            "moved": sum(n for (a, _), n in st["moves"].items() if by_id.get(a, {}).get("side") != "none")}       # определиться — не передумать
 
 
 async def _map_for(d: dict, pid: str) -> dict:
@@ -388,7 +390,7 @@ async def _publish(d: dict, p: dict, b: dict, text: str, parent, key: str) -> di
 async def more(dialog_id: int, x_pass: str | None = Header(None)):
     """Все доводы против позиции человека, которые ему ещё не приносили."""
     d, p = await _enter(dialog_id, x_pass)
-    return {"more": await cards.more(dialog_id, p["pid"]) if d["status"] != "closed" else []}
+    return await cards.more(dialog_id, p["pid"]) if d["status"] != "closed" else {"more": [], "undecided": False}
 
 
 @router.post("/api/d/{dialog_id}/chat/card")
@@ -397,9 +399,9 @@ async def card(dialog_id: int, request: Request, x_pass: str | None = Header(Non
     d, p = await _enter(dialog_id, x_pass)
     dialog._writable(d)
     b = await dialog._body(request)
-    act, ok = b.get("act"), False
+    act, ok, got = b.get("act"), False, None
     if act == "take":
-        ok = await cards.take(dialog_id, p["pid"], b.get("el"))
+        ok = got = await cards.take(dialog_id, p["pid"], b.get("el"))
     else:
         c = await cards.one(dialog_id, p["pid"], b.get("id"))
         if c and act in ("later", "skip"):
@@ -410,7 +412,7 @@ async def card(dialog_id: int, request: Request, x_pass: str | None = Header(Non
     if not ok:
         raise HTTPException(409, "Эта карточка уже неактуальна.")
     bump(dialog_id)
-    return {"ok": True}
+    return {"ok": True, **({"card": got} if got else {})}
 
 
 @router.post("/api/d/{dialog_id}/chat/detach")
@@ -691,7 +693,7 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
     show = await _near(els, new, must)
     data = await facil.place_messages({
         "question": d["question"],
-        "map": [{"id": e["id"], "type": e["type"], "text": e["text"],
+        "map": [{"id": e["id"], "type": e["type"], "text": e["text"], **({"undecided": True} if e["side"] == "none" else {}),
                  **({} if e["type"] != "argument" else {"question": e["parent_id"]} if e["side"] == "about" else
                     {} if e["parent_id"] not in els else
                     {els[e["parent_id"]]["type"]: e["parent_id"], "side": e["side"]})}
@@ -748,6 +750,9 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
             if kind is None:
                 e = el(x.get("element"))
                 eid = e["id"] if e else None
+            elif kind == "undecided":
+                eid = next((e["id"] for e in els.values() if e["type"] == "position" and e["side"] == "none"), None) or \
+                    await add("position", UNDECIDED, side="none")
             elif kind == "position":
                 if sum(e["type"] == "position" for e in els.values()) < MAX_POSITIONS:
                     eid = await add("position", x.get("text"))
@@ -798,6 +803,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
     for x in data.get("merge") if isinstance(data.get("merge"), list) else []:
         a, b = (el(x.get("from")), el(x.get("into"))) if isinstance(x, dict) else (None, None)
         if not a or not b or a["id"] == b["id"] or a["type"] != b["type"] or \
+                "none" in (a["side"], b["side"]) or \
                 (a["type"] == "argument" and (a["parent_id"], a["side"]) != (b["parent_id"], b["side"])):
             continue
         await ddb._run("INSERT OR IGNORE INTO d_chat_links (msg_id, el_id) SELECT msg_id, ? FROM d_chat_links WHERE el_id=?",

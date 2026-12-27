@@ -6,12 +6,13 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=14">
+<link rel="stylesheet" href="/static/dialog.css?v=15">
 </head>
 <body>
 <header id="top">
   <div class="who"><span class="nick" id="nick"></span><span class="round" id="roundBadge" hidden></span></div>
   <button type="button" class="ghost" id="mapBtn" hidden>Карта</button>
+  <button type="button" class="ghost" id="menuBtn" hidden>Ещё</button>
 </header>
 
 <!-- вход -->
@@ -80,6 +81,7 @@
   <div class="holdbox" id="firstHold" role="alert" hidden></div>
   <p class="notsent" id="firstFail" role="alert" hidden></p>
   <button type="button" class="primary" id="firstSend">Ответить</button>
+  <button type="button" class="secondary" id="firstLost">Я пока не определился</button>
   <p class="hint center" id="firstCount"></p>
 </section>
 
@@ -113,19 +115,35 @@
 </section>
 
 <!-- карта чата -->
-<section id="talkmap" class="screen" hidden>
+<div id="shade" hidden></div>
+<section id="talkmap" class="screen sheet" role="dialog" aria-label="Карта мнений" hidden>
+  <div class="sheethead"><i></i><b>Карта мнений</b><button type="button" class="sheetx" aria-label="Закрыть">×</button></div>
   <div id="talkmapBody"></div>
-  <button type="button" class="secondary" id="mapWaits">Доводы против моей позиции</button>
-  <button type="button" class="secondary" id="talkmapBack">Вернуться в чат</button>
+  <button type="button" class="secondary" id="mapWaits">Что говорит другая сторона</button>
 </section>
 
 <!-- ждут вашего ответа -->
-<section id="waits" class="screen" hidden>
-  <h1>Ждут вашего ответа</h1>
-  <p class="hint">Срока нет: можно подумать и вернуться. Этот список видите только вы. Раз в день бот присылает в Телеграм общую сводку.</p>
+<section id="waits" class="screen sheet" role="dialog" aria-labelledby="waitsTitle" hidden>
+  <div class="sheethead"><i></i><b id="waitsTitle"></b><button type="button" class="sheetx" aria-label="Закрыть">×</button></div>
+  <p class="hint" id="waitsHint">Срока нет: можно подумать и вернуться. Этот список видите только вы. Раз в день бот присылает в Телеграм общую сводку.</p>
   <div id="waitsBody"></div>
   <div id="waitsMore"></div>
-  <button type="button" class="secondary" id="waitsBack">Вернуться в чат</button>
+</section>
+
+<!-- меню -->
+<section id="menu" class="screen sheet" role="dialog" aria-label="Ещё" hidden>
+  <div class="sheethead"><i></i><b>Ещё</b><button type="button" class="sheetx" aria-label="Закрыть">×</button></div>
+  <button type="button" class="secondary" id="menuAi">Поговорить с ИИ наедине</button>
+  <p class="hint">Если трудно сказать сразу всем: ИИ расспросит вас и поможет собрать мысль. Там же лежит ваш разговор до чата.</p>
+  <button type="button" class="secondary" id="menuBackup">Показать резервный код</button>
+  <p class="hint">По нему вы вернётесь под своим ником с другого телефона.</p>
+</section>
+
+<!-- не открылось -->
+<section id="offline" class="screen" hidden>
+  <h1>Не получилось открыть чат</h1>
+  <p class="hint" id="offlineWhy"></p>
+  <button type="button" class="primary" id="offlineAgain">Попробовать ещё раз</button>
 </section>
 
 <!-- разговор с фасилитатором -->
@@ -215,7 +233,7 @@
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=12"></script>
-<script src="/static/dialog.js?v=14"></script>
+<script src="/static/chat.js?v=13"></script>
+<script src="/static/dialog.js?v=15"></script>
 </body>
 </html>
