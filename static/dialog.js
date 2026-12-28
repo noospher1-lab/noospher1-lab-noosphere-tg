@@ -280,7 +280,7 @@ async function onRecStop() {
 
 const ROOT = new Set(["home", "welcome", "talk", "offline"]);
 const TABS = ["talk", "talkmap", "mine"];               // три вкладки чата: под ними живут те же данные, чат не перезагружается
-const SHEETS = new Set(["menu"]);                       // выезжают поверх вкладки
+const SHEETS = new Set(["menu", "change"]);                       // выезжают поверх вкладки
 const chatMode = () => !!S.info && S.info.mode === "chat";
 
 function show(name) {
@@ -335,6 +335,7 @@ function pullDown(box) {
 function back() {
   if (S.screen === "summary") show("chat");
   else if (Talk.closeMenu()) return;
+  else if (S.screen === "change" && Talk.changeUp()) return;
   else if (SHEETS.has(S.screen)) show(S.tab || "talk");
   else if (TABS.includes(S.screen)) Talk.up();
   else if (chatMode() && S.me) Talk.open();

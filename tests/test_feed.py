@@ -64,7 +64,7 @@ def test_changes_add_up_to_full_state(chat, monkeypatch):
         who, h = rnd.randrange(3), None
         h = H(chat.p[who])
         s = get(chat, who)
-        act = rnd.choice(["say", "say", "say", "detach", "restore", "ask", "card", "card", "hide", "show", "keep", "more"])
+        act = rnd.choice(["say", "say", "say", "detach", "restore", "ask", "card", "card", "hide", "show", "keep", "more", "change", "change", "undo", "still"])
         mine = [m["id"] for m in s["msgs"] if m["mine"]]
         if act == "say":
             say(chat, who, rnd.choice(texts))
@@ -86,6 +86,21 @@ def test_changes_add_up_to_full_state(chat, monkeypatch):
         elif act == "card" and s["cards"]:
             c = rnd.choice(s["cards"])
             chat.post("/api/d/1/chat/card", json={"id": c["id"], "act": rnd.choice(["later", "skip", "agree"]), "to": None, "drop": "mine" in c and rnd.random() < .6}, headers=h)
+        elif act == "change" and mine:
+            i = rnd.choice(mine)
+            els = s["states"][str(i)]["els"]
+            if els:
+                chat.post("/api/d/1/chat/change", json={"msg": i, "el": rnd.choice(els), "how": rnd.choice(["wrong", "wrong", "reword", "drop", "moved"]),
+                                                        "text": rnd.choice(["слова раз", "слова два", "мои налоги"]), "by": None,
+                                                        "to": rnd.choice(["same", "question", "proposal"] + [p["id"] for p in s["map"]["positions"]])}, headers=h)
+        elif act == "undo":
+            for st in s["states"].values():
+                for o in st.get("swap", [])[:1]:
+                    chat.post("/api/d/1/chat/change", json={"how": "undo", "id": o["id"]}, headers=h)
+        elif act == "still":
+            for c in s["cards"]:
+                if c["kind"] == "still":
+                    chat.post("/api/d/1/chat/card", json={"id": c["id"], "act": rnd.choice(["fits", "unfit", "later"])}, headers=h)
         elif act == "keep":
             for st in s["states"].values():
                 for o in st.get("gave", [])[:1]:

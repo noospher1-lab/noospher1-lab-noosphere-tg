@@ -25,7 +25,7 @@ import time
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 
-from . import alarm, cards, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, mine, stance
+from . import alarm, cards, change, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, mine, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -112,6 +112,7 @@ async def init():
     await c.commit()
     await stance.init()
     await cards.init()
+    await change.init()
     await journal.init()
     await guard.init()
     if not masked:       # сообщения скрыли до этой версии, а их пересказ остался на карте
@@ -178,7 +179,7 @@ async def build_map(did: int) -> dict:
             to = st["now"].get(l["pid"])
             gave.setdefault(l["el_id"], {})[l["pid"]] = (to, any(s["pid"] == l["pid"] and s["to_el"] == to and s["convinced"] for s in st["shifts"]))
         elif (l["pid"], l["el_id"]) in dropped:
-            gave.setdefault(l["el_id"], {})[l["pid"]] = (None, True)
+            gave.setdefault(l["el_id"], {})[l["pid"]] = (None, bool(dropped[(l["pid"], l["el_id"])]))
         else:
             who.setdefault(l["el_id"], set()).add(l["pid"])
         msgs.setdefault(l["el_id"], []).append(l["msg_id"])
@@ -198,8 +199,21 @@ async def build_map(did: int) -> dict:
             n[x] = n.get(x, 0) + 1
         return [{"to": to, "won": by, "n": k} for (to, by), k in sorted(n.items(), key=lambda x: -x[1])]
 
+    swaps = await change.rows(did)
+    redir = change.follow(swaps, {i for i, x in who.items() if x}, set(by_id))
+    own = {s["new_el"] for s in swaps}
+
+    def prior(e):
+        """Ответы на прежние слова автора: лежат здесь, пока ответившие не решат, подходят ли они."""
+        got = []
+        for old in (a for a, b in redir.items() if b == e["id"]):
+            xs = [out(a) for a in els if a["type"] == "argument" and a["parent_id"] == old and (msgs.get(a["id"]) or who.get(a["id"]) or under(a))]
+            if xs:
+                got.append({"text": by_id[old]["text"], "objections": xs})
+        return got
+
     def out(e):
-        return {"id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], []),
+        return {**({"own": True} if e["id"] in own else {}), **({"prior": pr} if (pr := prior(e)) else {}), "id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], []),
                 "convinced": len(won.get(e["id"], ())), "gave": left_for(e["id"]), "side": e["side"],
                 "examples": [out(a) for a in under(e) if a["side"] == "example"],
                 "objections": [out(a) for a in under(e) if a["side"] in TO_ARGUMENT] if e["type"] == "argument" else []}
@@ -208,7 +222,10 @@ async def build_map(did: int) -> dict:
         return {s: sorted((out(a) for a in args if a["side"] == s), key=lambda a: -a["people"]) for s in names}
 
     def under(p):
-        return [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and (msgs.get(a["id"]) or who.get(a["id"]) or under(a))]
+        return [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and a["id"] not in redir and seen(a)]
+
+    def seen(a):
+        return msgs.get(a["id"]) or who.get(a["id"]) or under(a) or any(b == a["id"] and any(k["parent_id"] == o for k in els) for o, b in redir.items())
 
     positions = []
     for p in (e for e in els if e["type"] == "position"):
@@ -221,10 +238,10 @@ async def build_map(did: int) -> dict:
         positions.append(dict(out(p), people=backers, came=came, left=left, undecided=p["side"] == "none", reasons=st["reasons"].get(p["id"], []),
                               **sides(args, ("for", "against", "if"))))
     proposals = [dict(out(e), **sides(under(e), ("problem", "for", "against", "if")))
-                 for e in els if e["type"] == "proposal" and (msgs.get(e["id"]) or who.get(e["id"]) or under(e))]
+                 for e in els if e["type"] == "proposal" and e["id"] not in redir and seen(e)]
     proposals.sort(key=lambda p: -p["people"])
     questions = [dict(out(e), about=[out(a) for a in under(e)])
-                 for e in els if e["type"] == "question" and (msgs.get(e["id"]) or under(e))]
+                 for e in els if e["type"] == "question" and e["id"] not in redir and seen(e)]
     n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden'", (did,))
     return {"positions": positions, "questions": questions, "proposals": proposals, "people": n["n"],
             "moved": sum(n for (a, _), n in st["moves"].items() if by_id.get(a, {}).get("side") != "none")}       # определиться — не передумать
@@ -323,11 +340,12 @@ async def _limit(did: int, pid: str):
 
 
 async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False, quote: str = "",
-               about: int | None = None, key: str = "") -> int:
-    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, key, hour) VALUES (?,?,?,?,?,?,?,?,?)",
-                         (did, pid, parent, quote, text, int(via_ai), about, key, int(time.time()) // 3600))
-    bump(did)
-    kick(did)
+               about: int | None = None, key: str = "", state: str = "pending") -> int:
+    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, key, hour, state) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (did, pid, parent, quote, text, int(via_ai), about, key, int(time.time()) // 3600, state))
+    if state == "pending":
+        bump(did)
+        kick(did)
     return mid
 
 
@@ -389,9 +407,13 @@ async def _publish(d: dict, p: dict, b: dict, text: str, parent, key: str) -> di
         return {"held": held}
     if parent is not None:
         await cards.answered(dialog_id, p["pid"], parent)
-    if card:
+    about = card["el"] if card else None
+    if card and card["kind"] == "still":      # ответил на новые слова: прежний ответ снимается, новый встаёт к ним
+        await change.no_longer_fits(dialog_id, p["pid"], card)
+        about = card["target"]
+    elif card:
         await cards.close(card["id"], "answered")
-    mid = await post(dialog_id, p["pid"], text, parent, quote=quote, about=card["el"] if card else None, key=key)
+    mid = await post(dialog_id, p["pid"], text, parent, quote=quote, about=about, key=key)
     await journal.checked(dialog_id, p["pid"], mid)
     return {"id": mid}
 
@@ -425,6 +447,11 @@ async def card(dialog_id: int, request: Request, x_pass: str | None = Header(Non
         c = await cards.one(dialog_id, p["pid"], b.get("id"))
         if c and act in ("later", "skip"):
             await cards.close(c["id"], "later" if act == "later" else "skipped")
+            ok = True
+        elif c and act == "fits" and c["kind"] == "still":
+            ok = await change.still_fits(dialog_id, c)
+        elif c and act == "unfit" and c["kind"] == "still":
+            await change.no_longer_fits(dialog_id, p["pid"], c)
             ok = True
         elif c and act == "agree" and c["agree"]:
             ok = await cards.agree(dialog_id, p["pid"], c, b.get("to"), b.get("drop") is True)
@@ -483,6 +510,92 @@ async def restore(dialog_id: int, request: Request, x_pass: str | None = Header(
     await stance.take(dialog_id, p["pid"], mid)
     bump(dialog_id)
     return {"ok": True}
+
+
+async def _slot(did: int, e: dict, to) -> tuple:
+    """Куда поставить слова автора: to — "same", "question", "proposal" или {"position": id} — причина за эту позицию."""
+    if to == "same":
+        return e["type"], e["parent_id"], e["side"]
+    if to in ("question", "proposal"):
+        return to, None, None
+    q = to.get("position") if isinstance(to, dict) else None
+    if type(q) is int and await ddb._one("SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND active=1 AND type='position' AND side IS NOT 'none'", (q, did)):
+        return "argument", q, "for"
+    raise HTTPException(400, "Выберите, куда поставить эту мысль.")
+
+
+@router.post("/api/d/{dialog_id}/chat/change")
+async def change_(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """«Изменить» под своим сообщением: how — wrong (text, to) | drop (by) | reword (text, key) | moved (to) | undo (id)."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b, pid = await dialog._body(request), p["pid"]
+    how = b.get("how")
+    if how == "undo":
+        if not await change.undo(dialog_id, pid, b.get("id")):
+            raise HTTPException(404, "Это уже не вернуть. Напишите мысль ещё раз.")
+        bump(dialog_id)
+        return {"ok": True}
+    key = dialog._key(b)
+    if key and how == "reword":
+        had = await ddb._one("SELECT id FROM d_chat WHERE dialog_id=? AND pid=? AND key=?", (dialog_id, pid, key))
+        if had:
+            return {"ok": True, "id": had["id"]}
+    m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=? AND pid=? AND state='linked'", (b.get("msg"), dialog_id, pid)) if type(b.get("msg")) is int else None
+    e = await ddb._one("SELECT e.* FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id WHERE e.id=? AND l.msg_id=? AND e.active=1",
+                       (b.get("el"), m["id"])) if m and type(b.get("el")) is int else None
+    if not e or e["text"] == MASK:
+        raise HTTPException(404, "Этой мысли на карте уже нет. Обновите чат.")
+    log_ = {"how": how, "msg": m["id"], "el": e["id"], "was": e["text"]}
+    if e["type"] == "position":
+        to, st = b.get("to"), await stance.of(dialog_id, pid)
+        if how not in ("wrong", "moved") or type(to) is not int or to == e["id"] or not await ddb._one(
+                "SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND type='position' AND active=1", (to, dialog_id)):
+            raise HTTPException(400, "Выберите позицию.")
+        if how == "moved":
+            if not st or st["el_id"] == to:
+                raise HTTPException(409, "Вы уже на этой позиции.")
+            await stance.move(dialog_id, pid, to, None)
+        else:       # позицию не менял: её неверно записали
+            await ddb._run("UPDATE OR REPLACE d_chat_links SET el_id=? WHERE msg_id=? AND el_id=?", (to, m["id"], e["id"]))
+            await stance.recheck(dialog_id, pid, m["id"])
+            await stance.take(dialog_id, pid, m["id"])
+        await journal.event(dialog_id, pid, "change", **log_, to=to)
+        bump(dialog_id)
+        return {"ok": True}
+    if how == "drop":
+        if e["type"] == "question":
+            raise HTTPException(400, "Вопрос так не снять.")
+        by = b.get("by")
+        if by is not None and not (type(by) is int and by != e["id"] and await ddb._one(
+                "SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND type='argument' AND active=1", (by, dialog_id))):
+            raise HTTPException(400, "Этого довода на карте уже нет.")
+        await ddb._run("INSERT OR REPLACE INTO d_chat_drop (dialog_id, pid, el_id, by_el, hour) VALUES (?,?,?,?,?)", (dialog_id, pid, e["id"], by, int(time.time()) // 3600))
+        await ddb._run("DELETE FROM d_chat_agree WHERE dialog_id=? AND pid=? AND el_id=?", (dialog_id, pid, e["id"]))
+        await journal.event(dialog_id, pid, "change", **log_, by=by)
+        bump(dialog_id)
+        return {"ok": True}
+    if how not in ("wrong", "reword"):
+        raise HTTPException(400, "Не понял, что изменить.")
+    text = " ".join(dialog._text(b, "text", change.MAX_WORDS).split())
+    if len(text) < 3:
+        raise HTTPException(400, "Напишите мысль словами.")
+    slot = await _slot(dialog_id, e, b.get("to", "same") if how == "wrong" else "same")
+    if text.lower() == e["text"].lower() and slot == (e["type"], e["parent_id"], e["side"]):
+        raise HTTPException(400, "Слова те же. Напишите, как правильно.")
+    if how == "reword":
+        await _limit(dialog_id, pid)
+    held = await check(dialog_id, pid, text)
+    if held and (held["kind"] != "insult" or b.get("force") is not True):
+        return {"held": held}
+    async with _locks.setdefault(dialog_id, asyncio.Lock()):       # не под руку ИИ, который сейчас раскладывает
+        if not await ddb._one("SELECT 1 FROM d_chat_links WHERE msg_id=? AND el_id=?", (m["id"], e["id"])):
+            raise HTTPException(409, "Карта только что изменилась. Откройте «Изменить» ещё раз.")
+        mid = await post(dialog_id, pid, text, m["id"], key=key, state="linked") if how == "reword" else m["id"]
+        new = await change.replace(dialog_id, pid, m, e["id"], text, slot, how, mid)
+    await journal.event(dialog_id, pid, "change", **log_, now=new)
+    bump(dialog_id)
+    return {"ok": True, "id": mid}
 
 
 @router.post("/api/d/{dialog_id}/chat/keep")
@@ -578,7 +691,8 @@ async def hide(did: int, mid: int) -> bool:
     if not m:
         return False
     was = await ddb._all("SELECT id, type, text FROM d_chat_els WHERE active=1 AND id IN "
-                         "(SELECT el_id FROM d_chat_links WHERE msg_id=? UNION SELECT el_id FROM d_chat_off WHERE msg_id=?)", (mid, mid))
+                         "(SELECT el_id FROM d_chat_links WHERE msg_id=? UNION SELECT el_id FROM d_chat_off WHERE msg_id=? UNION SELECT s.old_el FROM d_chat_swap s "
+                         "LEFT JOIN d_chat_swap_msgs x ON x.swap_id=s.id WHERE s.msg_id=? OR x.msg_id=?)", (mid,) * 4)
     await _off_map(mid, "hidden")
     for e in was:
         # то же самое сказал своими словами кто-то ещё — мысль принадлежит и ему
@@ -680,7 +794,8 @@ async def _orphans(did: int, mids: list[int]) -> set[int]:
         "UNION SELECT first_el FROM d_chat_stance WHERE dialog_id=? UNION SELECT from_el FROM d_chat_shift WHERE dialog_id=? "
         "UNION SELECT to_el FROM d_chat_shift WHERE dialog_id=? UNION SELECT convinced FROM d_chat_shift WHERE dialog_id=? "
         "UNION SELECT el_id FROM d_chat_drop WHERE dialog_id=? UNION SELECT by_el FROM d_chat_drop WHERE dialog_id=? "
-        "UNION SELECT o.el_id FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id WHERE m.dialog_id=?", (did, *mids) + (did,) * 9)}
+        "UNION SELECT old_el FROM d_chat_swap WHERE dialog_id=? UNION SELECT new_el FROM d_chat_swap WHERE dialog_id=? "
+        "UNION SELECT o.el_id FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id WHERE m.dialog_id=?", (did, *mids) + (did,) * 11)}
     up = {e["id"]: e["parent_id"] for e in await ddb._all("SELECT id, parent_id FROM d_chat_els WHERE dialog_id=? AND active=1", (did,))}
     for i in list(keep):
         while up.get(i) and up[i] not in keep:
@@ -694,7 +809,8 @@ async def resort(did: int, mid: int | None = None) -> int:
     и снятое автором не меняются, лишних вопросов и карточек никто не получает. ИИ не ответил — карта прежняя."""
     async with _locks.setdefault(did, asyncio.Lock()):
         rows = await ddb._all("SELECT * FROM d_chat WHERE dialog_id=? AND state IN ('linked','ignored') ORDER BY id", (did,))
-        rows = [m for m in rows if mid is None or m["id"] == mid]
+        said = {x for s in await change.rows(did) for x in (s["msg_id"], s["new_msg"])}      # здесь автор уже сказал сам
+        rows = [m for m in rows if (mid is None or m["id"] == mid) and m["id"] not in said]
         for i in range(0, len(rows), BATCH):
             await _place(did, rows[i:i + BATCH], again=True)
         return len(rows)
@@ -771,7 +887,8 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
     must = {i for m in items for i in (m["reply_to"] or {}).get("elements", []) + [(m["reply_to"] or {}).get("about")] if i}
     must |= {r["el_id"] for m in new for r in await ddb._all("SELECT DISTINCT l.el_id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id "
                                                              "WHERE c.dialog_id=? AND c.pid=?", (did, m["pid"]))}
-    show = await _near(els, new, must)
+    redir = {} if again else await change.redirect(did)
+    show = await _near(els, new, must) - set(redir)       # прежние слова, за которыми никого: новое к ним не приписываем
     data = await facil.place_messages({
         "question": d["question"],
         "map": [{"id": e["id"], "type": e["type"], "text": e["text"], **({"undecided": True} if e["side"] == "none" else {}), **({"hidden": True} if e["text"] == MASK else {}),
@@ -797,9 +914,11 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
 
 async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool = False):
     refs: dict[str, int] = {}
+    redir = await change.redirect(did)
 
     def el(x, type_=None):
-        e = els.get(refs.get(x) if isinstance(x, str) else x if isinstance(x, int) else None)
+        x = refs.get(x) if isinstance(x, str) else x if isinstance(x, int) else None
+        e = els.get(redir.get(x, x))
         return e if e and (type_ is None or e["type"] == type_) else None
 
     async def add(type_, text, parent=None, side=None):
@@ -897,6 +1016,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
         await ddb._run("DELETE FROM d_chat_off WHERE el_id=?", (a["id"],))
         await ddb._run("UPDATE d_chat_els SET parent_id=? WHERE parent_id=?", (b["id"], a["id"]))
         await ddb._run("UPDATE d_chat_els SET active=0 WHERE id=?", (a["id"],))
+        await change.merged(did, a["id"], b["id"])
         await stance.merged(did, a["id"], b["id"])
         await cards.merged(did, a["id"], b["id"])
         picks = {k: [b["id"] if x == a["id"] else x for x in xs] for k, xs in picks.items()}

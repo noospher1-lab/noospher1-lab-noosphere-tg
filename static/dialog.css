@@ -314,3 +314,8 @@ body.tabbed #talk .composer { padding-bottom: 8px; }
 .hby { border: 0; border-left: 3px solid var(--ok); background: none; text-align: left; padding: 2px 0 2px 10px; cursor: pointer; } .hby:disabled { cursor: default; } .hby span { display: block; font-size: 13px; color: var(--hint); }
 .hwhy { color: var(--hint); font-size: 14px; } .hwon { margin-top: 8px; }
 @media (max-width: 350px) { .segs { gap: 14px; } .segs button { font-size: 14px; } }
+
+/* изменить свою мысль */
+#chBody { display: flex; flex-direction: column; gap: 10px; } #chBody h2 { margin: 6px 0 8px; }
+.chq { border-left: 3px solid color-mix(in srgb, var(--hint) 45%, transparent); padding: 2px 0 2px 10px; overflow-wrap: anywhere; } .chq s, .chq .meta { display: block; color: var(--hint); } .chq .meta:not(:first-child) { margin-top: 6px; }
+#chBody .chips button { min-height: 38px; }

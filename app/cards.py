@@ -15,20 +15,21 @@
 - «Согласен» — подпись под чужим доводом. Позиция при этом меняется, только если человек сам так сказал.
 """
 
-from . import dialog_db as ddb, stance
+from . import change, dialog_db as ddb, stance
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS d_chat_cards (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     dialog_id  INTEGER NOT NULL,
     pid        TEXT NOT NULL,                  -- кому
-    kind       TEXT NOT NULL,                  -- against | question | why | reply
+    kind       TEXT NOT NULL,                  -- against | question | why | reply | still: ваш ответ ещё подходит?
     el_id      INTEGER,                        -- довод или вопрос на карте
     msg_id     INTEGER,                        -- reply: чем именно ответили
     at_msg     INTEGER,                        -- своё сообщение, после которого пришла
     status     TEXT NOT NULL DEFAULT 'new'     -- new | later | answered | agreed | skipped
 );
-CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_el ON d_chat_cards (dialog_id, pid, el_id) WHERE kind<>'reply';
+DROP INDEX IF EXISTS d_chat_cards_el;
+CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_one ON d_chat_cards (dialog_id, pid, el_id) WHERE kind NOT IN ('reply','still');
 CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_msg ON d_chat_cards (dialog_id, pid, msg_id) WHERE kind='reply';
 CREATE TABLE IF NOT EXISTS d_chat_clash (     -- два довода, которые прямо спорят друг с другом
     dialog_id  INTEGER NOT NULL,
@@ -81,6 +82,8 @@ class Board:
         for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
             x["signed"].setdefault(a["el_id"], set()).add(a["pid"])
         x["dropped"] = {(r["pid"], r["el_id"]) for r in await ddb._all("SELECT pid, el_id FROM d_chat_drop WHERE dialog_id=?", (did,))}
+        held = {i for i, ls in x["links"].items() if any((l["pid"], i) not in x["dropped"] for l in ls)} | {i for i, s in x["signed"].items() if s}
+        x["redir"] = change.follow(await change.rows(did), held, set(x["els"]))
         x["now"] = {r["pid"]: r["el_id"] for r in await ddb._all("SELECT pid, el_id FROM d_chat_stance WHERE dialog_id=?", (did,))}
         x["shifts"] = await ddb._all("SELECT pid, msg_id, from_el, to_el FROM d_chat_shift WHERE dialog_id=? AND status='yes'", (did,))
         for c in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? ORDER BY rowid", (did,)):
@@ -97,7 +100,7 @@ class Board:
     def of(cls, did: int, pid: str, base: dict, mine: int | None) -> "Board":
         b = cls()
         b.did, b.pid, b.mine, b.msgs = did, pid, mine, base.get("msgs")
-        b.now, b.shifts = base["now"], base["shifts"]
+        b.now, b.shifts, b.redir = base["now"], base["shifts"], base["redir"]
         b.els, b.links, b.signed, b.clash, b.dropped = base["els"], base["links"], base["signed"], base["clash"], base["dropped"]
         b.lost = bool(mine) and b.els.get(mine, {}).get("side") == "none"      # пока не определился
         return b
@@ -322,6 +325,14 @@ async def read(did: int, pid: str, rows: list[dict], base: dict, mine: int | Non
 async def _view(b: Board, r: dict) -> dict | None:
     """Карточка для показа. None — она потеряла смысл: сообщение скрыли, мысль сняли, человек сменил сторону."""
     e = b.els.get(r["el_id"])
+    if r["kind"] == "still":
+        old, src = b.els.get(e["parent_id"]) if e else None, await b.message(r["msg_id"])
+        new = b.els.get(b.redir.get(old["id"])) if old else None
+        if not new or not src or b.pid not in b.people(e["id"]):
+            return None
+        return {"id": r["id"], "kind": "still", "status": r["status"], "at": r["at_msg"], "el": e["id"], "text": e["text"], "yours": "", "was": old["text"],
+                "now": new["text"], "target": new["id"], "fits": change.fits(old, new), "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]},
+                "answers": [], "agree": False, "moves": []}
     if r["kind"] == "reply":
         src = await b.message(r["msg_id"])
         if e and b.pid in b.people(e["id"]):
@@ -393,7 +404,7 @@ async def take(did: int, pid: str, el) -> dict | None:
     b = await Board.load(did, pid)
     if type(el) is not int or el not in await candidates(b) or not await _add(did, pid, "against", el=el):
         return None
-    r = await ddb._one("SELECT * FROM d_chat_cards WHERE dialog_id=? AND pid=? AND el_id=? AND kind<>'reply'", (did, pid, el))
+    r = await ddb._one("SELECT * FROM d_chat_cards WHERE dialog_id=? AND pid=? AND el_id=? AND kind NOT IN ('reply','still')", (did, pid, el))
     return await _view(b, r)
 
 

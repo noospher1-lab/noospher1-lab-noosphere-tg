@@ -153,6 +153,7 @@ const Talk = (() => {
   }
 
   function keepArg(a, chip, up) {
+    for (const p of a.prior || []) p.objections.forEach(o => { keepArg(o, chip, a.id); T.els.get(o.id).onto = p.text; });
     T.els.set(a.id, { text: a.text, chip, side: a.side, n: a, up, type: "arg" });
     a.objections.concat(a.examples).forEach(o => keepArg(o, chip, a.id));
   }
@@ -179,11 +180,11 @@ const Talk = (() => {
     }
     for (const p of r.map.proposals) {
       T.els.set(p.id, { text: p.text, chip: "pr", n: p, type: "prop" });
-      for (const a of [...p.problem, ...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, "pr", p.id);
+      for (const a of [...p.problem, ...p.for, ...p.against, ...p.if, ...p.examples, ...(p.prior || []).flatMap(x => x.objections)]) keepArg(a, "pr", p.id);
     }
     for (const q of r.map.questions) {
       T.els.set(q.id, { text: q.text, chip: "q", n: q, type: "q" });
-      for (const a of q.about) keepArg(a, "q", q.id);
+      for (const a of [...q.about, ...(q.prior || []).flatMap(x => x.objections)]) keepArg(a, "q", q.id);
     }
     nameAll(r.map.positions);
     $("talkComposer").hidden = r.closed; $("talkClosed").hidden = !r.closed;
@@ -321,7 +322,7 @@ const Talk = (() => {
     return kindWord(e);
   }
   const kindWord = e => (e.side ? (e.chip === "pr" && { for: "За предложение", against: "Против предложения" }[e.side] || KIND[e.side]) : e.chip === "q" ? "Вопрос" : e.chip === "pr" ? "Предложение" : "Позиция") + ": ";
-  const offKey = st => ((st && st.off) || []).map(o => o.id).join() + "/" + ((st && st.gave) || []).map(o => o.id).join();
+  const offKey = st => ((st && st.off) || []).map(o => o.id).join() + "/" + ((st && st.gave) || []).map(o => o.id).join() + "/" + ((st && st.swap) || []).map(o => o.id).join();
   const askKey = st => st && st.ask ? st.ask.id + st.ask.stage : "";
 
   function fillFoot(f, m, st) {
@@ -335,8 +336,10 @@ const Talk = (() => {
     }
     if (st.off && !T.closed) f.append(el("div", { class: "off" }, el("span", null, "Вы сняли с карты. Само сообщение осталось в чате."),
       ...st.off.map(o => el("div", null, el("s", null, o.text), el("button", { type: "button", onclick: e => restore(m.id, o.id, e.target) }, "Вернуть")))));
-    if (st.gave) f.append(el("div", { class: "off" }, el("span", null, "Вы больше не защищаете этот довод. На карте это видно без вашего ника."),
+    if (st.gave) f.append(el("div", { class: "off" }, el("span", null, "Вы больше так не считаете. На карте это видно без вашего ника."),
       ...st.gave.map(o => el("div", null, el("s", null, o.text), T.closed ? null : el("button", { type: "button", onclick: e => keepArgument(o.id, e.target) }, "Вернуть")))));
+    for (const x of st.swap || []) f.append(el("div", { class: "off" }, el("span", null, x.how === "reword" ? "Вы сказали точнее, на карте теперь новые слова." : "Вы исправили ИИ, на карте теперь ваши слова."),
+      el("div", null, el("s", null, x.was), T.closed ? null : el("button", { type: "button", onclick: e => undoChange(x.id, e.target) }, "Вернуть"))));
     if (st.ask && !T.closed) f.append(askPanel(st.ask));
     const c = inline();
     if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
@@ -362,7 +365,7 @@ const Talk = (() => {
     box.replaceChildren(...[
       T.closed ? null : item("Ответить", () => setReply(m)),
       item("Скопировать", async () => { try { await navigator.clipboard.writeText(m.text); toast("Скопировано"); } catch (e) { toast("Не получилось скопировать. Зажмите текст и выделите его."); } }),
-      ...(fix ? on.length < 2 ? [item("Поняли не так", () => detach(m.id))] : on.map(id => item(`Поняли не так: «${cut(T.els.get(id).text, 34)}»`, () => detach(m.id, id))) : []),
+      fix && on.length ? item("Изменить", () => openChange(m, on)) : null,
       m.mine ? null : item("Здесь личные данные", () => askFlag(m)),
       el("span", { class: "num" }, `Сообщение №${m.id}`)].filter(Boolean));
     $("ctx").hidden = false;
@@ -379,6 +382,109 @@ const Talk = (() => {
     $("ctx").hidden = true; list().querySelectorAll(".held").forEach(n => n.classList.remove("held"));
     if (tg && S.screen === "talk") tg.BackButton.hide();
     return true;
+  }
+
+  // --- «Изменить»: почему мысль больше не такая, говорит сам человек -----------------------
+
+  function openChange(m, on) {
+    T.ch = { m, on, key: newKey(), steps: [] };
+    show("change"); track("change");
+    step(on.length > 1 ? pickThought : () => reasons(on[0]));
+  }
+
+  function step(f) { T.ch.steps.push(f); f(); }
+  function changeUp() {
+    if (!T.ch || T.ch.steps.length < 2) return false;
+    T.ch.steps.pop(); T.ch.steps[T.ch.steps.length - 1](); return true;
+  }
+
+  function sheet(title, ...kids) {
+    $("chTitle").textContent = title;
+    $("chBody").replaceChildren(...kids.flat().filter(Boolean),
+      ...(T.ch.steps.length > 1 ? [el("button", { class: "link small", type: "button", onclick: changeUp }, "Назад")] : []));
+    $("change").scrollTop = 0;
+  }
+  const choice = (name, about, f) => el("button", { class: "arow", type: "button", onclick: f }, el("p", null, el("b", null, name)), about ? el("span", { class: "meta" }, about) : null);
+  const quoted = id => el("p", { class: "chq" }, T.els.get(id).text);
+
+  function pickThought() {
+    sheet("Что изменить?", T.ch.on.map(id => choice(T.els.get(id).text, null, () => step(() => reasons(id)))));
+  }
+
+  function reasons(id) {
+    const e = T.els.get(id);
+    if (!e) { toast("Этой мысли на карте уже нет."); show("talk"); return; }
+    if (e.type === "pos") {
+      sheet("Изменить позицию", quoted(id),
+        choice("ИИ понял неправильно", "Я такого не говорил", () => step(() => pickPosition(id, "wrong"))),
+        choice("Я передумал", "Раньше так считал, теперь иначе", () => step(() => pickPosition(id, "moved"))));
+      return;
+    }
+    sheet("Изменить", quoted(id),
+      choice("ИИ понял неправильно", "Я такого не говорил. Напишу, как правильно", () => step(() => words(id, "wrong"))),
+      e.type === "q" ? null : choice(e.type === "prop" ? "Больше этого не предлагаю" : "Больше так не считаю", e.type === "prop" ? "Предложение останется на карте с пометкой" : "Говорил, но этот довод больше не защищаю", () => step(() => dropIt(id))),
+      choice("Скажу точнее", "Мысль та же, слова были неудачные", () => step(() => words(id, "reword"))));
+  }
+
+  async function sendChange(body, btns, said) {
+    btns.forEach(b => { b.disabled = true; });
+    try {
+      const r = await api("/chat/change", { method: "POST", wait: 45000, body: Object.assign({ msg: T.ch.m.id }, body) });
+      if (r.held) return r.held;
+      haptic("success"); show("talk"); toast(said, 4500); return null;
+    } catch (e) { toast(e.message, 5000); return null; }
+    finally { btns.forEach(b => { b.disabled = false; }); }
+  }
+
+  function pickPosition(id, how) {
+    const ps = T.map.positions.filter(p => p.id !== id);
+    sheet(how === "moved" ? "Что вы думаете теперь?" : "Как правильно?", how === "moved" ? el("p", { class: "hint" }, "Потом бот спросит почему. Ответ можно пропустить.") : null,
+      ps.map(p => choice(p.undecided ? "Пока не определился" : p.text, null, e => sendChange({ el: id, how, to: p.id }, [e.currentTarget], how === "moved" ? "Позиция изменена" : "Исправлено"))),
+      how === "wrong" ? choice("Просто убрать с карты", "Сообщение останется в чате", () => { show("talk"); detach(T.ch.m.id, id); }) : null,
+      el("p", { class: "hint" }, "Вашего варианта нет? Напишите его в чат обычным сообщением."));
+  }
+
+  function dropIt(id) {
+    const e = T.els.get(id), xs = [...(e.n.objections || []), ...(e.n.against || [])].filter(o => o.people);
+    const go = by => ev => sendChange({ el: id, how: "drop", by }, [ev.currentTarget], "Готово. Вернуть можно под сообщением");
+    sheet(xs.length ? "Что вас убедило?" : "Снять довод?", quoted(id),
+      xs.map(o => choice(o.text, null, go(o.id))),
+      choice(xs.length ? "Другое" : "Да, больше так не считаю", "На карте будет число, без вашего ника", go(null)));
+  }
+
+  function words(id, how) {
+    const e = T.els.get(id), wrong = how === "wrong", ch = T.ch;
+    const t = el("textarea", { rows: 3, maxlength: 160, id: "chText", "aria-label": wrong ? "Как правильно" : "Новые слова" });
+    t.value = ch.text && ch.textFor === id + how ? ch.text : e.text;
+    const left = el("span", { class: "meta" }), holdBox = el("div", { class: "holdbox", id: "chHold", hidden: true });
+    const upd = () => { ch.text = t.value; ch.textFor = id + how; left.textContent = `Осталось знаков: ${160 - t.value.length}`; };
+    t.addEventListener("input", upd); upd();
+    let to = "same";
+    const own = typeof e.chip === "number" && e.up === e.chip ? e.chip : null;
+    const now = e.type === "prop" ? "Предложение" : e.type === "q" ? "Вопрос" : own && e.side === "for" ? `За «${short(own)}»` : own && e.side === "against" ? `Против «${short(own)}»` : kindWord(e).replace(/: $/, "");
+    const spots = [["same", now], ...T.map.positions.filter(p => !p.undecided && !(p.id === own && e.side === "for")).slice(0, 5).map(p => [{ position: p.id }, `За «${short(p.id)}»`]),
+      ...(e.type === "q" ? [] : [["question", "Вопрос"]]), ...(e.type === "prop" ? [] : [["proposal", "Предложение"]])];
+    const chips = spots.map(([v, name]) => { const b = el("button", { type: "button", "aria-pressed": String(v === to) }, name); b.onclick = () => { to = v; chips.forEach(c => c.setAttribute("aria-pressed", String(c === b))); }; return b; });
+    const ok = el("button", { class: "primary", type: "button" }, wrong ? "Исправить" : "Отправить в чат");
+    const go = async force => {
+      if (!t.value.trim()) { t.focus(); return; }
+      holdBox.hidden = true; ok.textContent = "Проверяю…";
+      const held = await sendChange({ el: id, how, text: t.value.trim(), to, key: ch.key, force: !!force }, [ok], wrong ? "На карте теперь ваши слова" : "Отправлено. На карте новые слова");
+      ok.textContent = wrong ? "Исправить" : "Отправить в чат";
+      if (held) { hold(held, "chHold", "chText", go); holdBox.scrollIntoView({ block: "nearest" }); }
+    };
+    ok.onclick = () => go(false);
+    const answered = [...(e.n.objections || []), ...(e.n.against || []), ...(e.n.about || [])].length;
+    sheet(wrong ? "Как правильно?" : "Скажите точнее", wrong ? null : el("p", { class: "hint" }, "Старое сообщение останется в чате, новое встанет рядом с ним."),
+      t, left, wrong ? el("div", null, el("h2", null, "Куда это на карте"), el("div", { class: "chips" }, chips)) : null, holdBox, ok,
+      wrong ? el("button", { class: "secondary", type: "button", onclick: () => { show("talk"); detach(ch.m.id, id); } }, "Просто убрать с карты") : null,
+      answered ? el("p", { class: "hint" }, "На прежние слова уже ответили. Мы спросим этих людей, подходит ли их ответ к новым.") : null);
+    autosize(t);
+  }
+
+  async function undoChange(id, btn) {
+    btn.disabled = true;
+    try { await api("/chat/change", { method: "POST", body: { how: "undo", id } }); toast("Вернули как было"); } catch (e) { btn.disabled = false; toast(e.message); }
   }
 
   /** Потянул сообщение влево — ответить, как в Телеграме. */
@@ -477,7 +583,11 @@ const Talk = (() => {
       return b;
     });
     const go = reason => answerAsk("/chat/why", { id: a.id, reason, convinced: pick }, box);
-    box.append(...[el("b", null, `Вы теперь здесь: «${a.to}». Что изменило ваше мнение?`),
+    // возвращается к прежнему мнению: напомнить, что его тогда увело
+    const back = a.before ? ["Нашёл ответ на этот довод", "Этот довод меня больше не убеждает"].map(x => el("button", { class: "pill", type: "button", onclick: () => { t.value = x; t.dispatchEvent(new Event("input")); } }, x)) : [];
+    const here = T.names.has(a.to_id) ? short(a.to_id) : a.to;
+    box.append(...[el("b", null, a.before ? `Вы вернулись к «${here}». Что изменилось?` : `Вы теперь здесь: «${here}». Что изменило ваше мнение?`),
+      a.before ? el("div", { class: "chq" }, el("span", { class: "meta" }, a.before.hour ? `${day(a.before.hour)} вас переубедил довод` : "Раньше вас переубедил довод"), el("p", null, a.before.text)) : null, ...back,
       args.length ? el("p", null, "Чей-то довод?") : null, ...pills, t,
       el("div", { class: "acts" },
         el("button", { class: "primary", type: "button", onclick: () => (t.value.trim() || pick ? go(t.value.trim()) : t.focus()) }, "Показать на карте"),
@@ -508,6 +618,18 @@ const Talk = (() => {
           c.mine ? btn("secondary", `Позиция прежняя, но свой довод «${c.mine.text}» снимаю`, () => cardAct({ id: c.id, act: "agree", drop: true }, box)) : null,
           btn("primary", c.mine ? "Замечание верное, но мой довод в силе" : "Нет, согласен только с этим", () => cardAct({ id: c.id, act: "agree" }, box)),
           btn("link small", "Назад", () => { T.agreeing = null; redraw(c); })));
+      return box;
+    }
+    if (c.kind === "still") {
+      box.append(...[el("b", null, `${c.msg.nick} уточнил свои слова. Ваш ответ ещё подходит?`),
+        el("div", { class: "chq" }, el("span", { class: "meta" }, "Было"), el("s", null, c.was), el("span", { class: "meta" }, "Стало"), el("p", null, c.now)),
+        el("div", { class: "yours" }, el("b", null, "Вы ответили"), el("span", null, c.text)),
+        el("div", { class: "acts two" },
+          c.fits ? btn("primary", "Да, подходит", () => cardAct({ id: c.id, act: "fits" }, box)) : null,
+          btn(c.fits ? "secondary" : "primary", "Отвечу иначе", () => { show("talk"); setReply(T.msgs.get(c.msg.id) || c.msg, null, c.id); }),
+          btn("secondary", "Уже не подходит", async () => { if (await cardAct({ id: c.id, act: "unfit" }, box)) toast("Ваш ответ снят с карты. Сообщение осталось в чате."); }),
+          btn("secondary", "Пропустить", () => cardAct({ id: c.id, act: "skip" }, box))),
+        el("p", { class: "only" }, "Это видите только вы. Пока вы не решили, ответ лежит на карте отдельно, в «Ответах на прежние слова».")]);
       return box;
     }
     const title = { against: c.side ? `Довод за «${cut(c.side, 40)}». Что вы скажете?` : c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: c.lost ? "Что вам нужно узнать, чтобы решить?" : "Почему вы так думаете?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
@@ -724,13 +846,13 @@ const Talk = (() => {
   const WHAT = { false: "Основание оспаривают", offpoint: "Говорят, что к делу не относится" };
   /** Кто-то отказался от довода: сколько людей и где они теперь. Кто именно, не пишем. */
   const gave = x => (x.gave || []).map(g => el("span", { class: "gave" },
-    `${g.won ? plural(g.n, "Переубеждён", "Переубеждены", "Переубеждены") : plural(g.n, "Передумал", "Передумали", "Передумали")}: ${g.n}, ` +
-    (g.to ? `теперь «${short(g.to)}»` : "позиция прежняя")));
+    `${g.won ? plural(g.n, "Переубеждён", "Переубеждены", "Переубеждены") : g.to ? plural(g.n, "Передумал", "Передумали", "Передумали") : plural(g.n, "Отказался", "Отказались", "Отказались")}: ${g.n}` +
+    (g.to ? `, теперь «${short(g.to)}»` : typeof (T.els.get(x.id) || {}).chip === "number" ? ", позиция прежняя" : "")));
   const moves = p => [...p.came.map(x => `${plural(x.n, "Пришёл", "Пришли", "Пришли")} ${x.n} из «${short(x.id)}»`),
     ...p.left.map(x => `${plural(x.n, "Ушёл", "Ушли", "Ушли")} ${x.n} в «${short(x.id)}»`)];
 
   function meta(a) {
-    const parts = [a.people ? people(a.people) : null, a.objections && a.objections.length ? num(a.objections.length, "возражение", "возражения", "возражений") : null,
+    const parts = [a.people ? people(a.people) : null, a.objections && a.objections.length ? num(a.objections.length, "возражение", "возражения", "возражений") : null, a.own ? "слова автора" : null,
       a.examples && a.examples.length ? num(a.examples.length, "пример", "примера", "примеров") : null].filter(Boolean);
     return [parts.length ? el("span", { class: "meta" }, parts.join(" · ")) : null, a.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(a.convinced)}`) : null];
   }
@@ -764,7 +886,7 @@ const Talk = (() => {
     }
     if (T.seg === "prop") {
       const n = (xs, a, b, c) => xs.length ? num(xs.length, a, b, c) : null;
-      body.replaceChildren(...(m.proposals.length ? m.proposals.map(p => el("button", { class: "arow", type: "button", "data-el": p.id, onclick: () => into(p.id) }, el("p", null, p.text),
+      body.replaceChildren(...(m.proposals.length ? m.proposals.map(p => el("button", { class: "arow", type: "button", "data-el": p.id, onclick: () => into(p.id) }, el("p", null, p.text), ...gave(p),
         el("span", { class: "meta" }, [num(p.people, "поддерживает", "поддерживают", "поддерживают"), n(p.against, "возражение", "возражения", "возражений"), n(p.if, "условие", "условия", "условий")].filter(Boolean).join(" · ")))) :
         [blank("Предложений пока нет", "Напишите в чат, что стоило бы сделать. Предложение появится здесь.")]));
       return;
@@ -779,7 +901,7 @@ const Talk = (() => {
           el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
           el("span", { class: "meta" }, [p.undecided ? null : why ? num(why, "довод", "довода", "доводов") : "причин пока не назвали", ...moves(p)].filter(Boolean).join(" · ")));
       }),
-      el("p", { class: "hint foot" }, `В чате ${people(m.people)}. ` + (m.moved ? `${plural(m.moved, "Передумал", "Передумали", "Передумали")}: ${m.moved}. ` : "") + "Мысли раскладывает ИИ и может ошибиться. Если вас поняли не так, нажмите на своё сообщение в чате.")] :
+      el("p", { class: "hint foot" }, `В чате ${people(m.people)}. ` + (m.moved ? `${plural(m.moved, "Передумал", "Передумали", "Передумали")}: ${m.moved}. ` : "") + "Мысли раскладывает ИИ и может ошибиться. Если вас поняли не так, нажмите на своё сообщение в чате и выберите «Изменить».")] :
       [blank("Карта пока пустая", "Она растёт сама, когда люди пишут в чат.")]));
   }
 
@@ -792,16 +914,17 @@ const Talk = (() => {
     const kind = e.type === "pos" ? "Позиция" : e.type === "prop" ? "Предложение" : e.type === "q" ? "Вопрос" :
       { for: own ? `Довод за ${own}` : "Довод за", against: own ? `Довод против ${own}` : "Довод против", if: "Условие", example: "Пример", problem: "Какую проблему решает", about: "Ответ на вопрос" }[e.side] || WHAT[e.side] || "Возражение";
     const objected = pe && pe.type === "arg";
-    const out = [el("span", { class: "kind k-" + (e.side || e.type) }, kind),
-      objected ? el("button", { class: "onto", type: "button", onclick: up }, pe.text) : null,
+    const out = [el("span", { class: "kind k-" + (e.side || e.type) }, kind + (x.own ? " · слова автора" : "")),
+      objected ? el("button", { class: "onto", type: "button", onclick: up }, e.onto || pe.text) : null,
       el("h1", null, e.lost ? "Пока не определились" : e.text)];
     if (e.type === "pos") out.push(el("p", { class: "count" }, el("b", null, x.people), ` из ${T.map.people} в чате`), ...moves(x).map(t => el("span", { class: "gave" }, t)),
       x.reasons.length ? el("details", { class: "why" }, el("summary", null, "Почему передумали"), x.reasons.map(r => el("p", null, r.text))) : null);
-    else if (e.type === "prop") out.push(el("p", { class: "count" }, el("b", null, x.people), " " + plural(x.people, "поддерживает", "поддерживают", "поддерживают")));
+    else if (e.type === "prop") out.push(...gave(x), el("p", { class: "count" }, el("b", null, x.people), " " + plural(x.people, "поддерживает", "поддерживают", "поддерживают")));
     else if (e.type === "arg") out.push(...gave(x), el("p", { class: "count" }, x.people ? [el("b", null, x.people), " " + plural(x.people, "человек так считает", "человека так считают", "человек так считают")] : "Сейчас за этим никто не стоит"),
       x.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(x.convinced)}`) : null);
     out.push(part(x.problem, "Какую проблему решает"), part(x.for, e.lost ? "Чего не хватает, чтобы решить" : e.type === "pos" ? "Почему" : "За", "for"), part(x.against, "Против", "against"),
-      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), part(x.examples, "Примеры"));
+      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), part(x.examples, "Примеры"),
+      ...(x.prior || []).map(p => el("div", { class: "part" }, el("h2", null, "Ответы на прежние слова", el("b", null, p.objections.length)), el("p", { class: "chq" }, el("s", null, p.text)), ...p.objections.map(row))));
     if (e.type === "q" && !x.about.length) out.push(el("p", { class: "empty" }, "На это пока никто не ответил."));
     if (e.type === "pos" && !["for", "against", "if", "examples"].some(k => x[k].length)) out.push(el("p", { class: "empty" }, "Причин пока не назвали."));
     // откуда это взялось: сами сообщения. У позиции их не показываем, они и так разобраны на доводы
@@ -907,5 +1030,5 @@ const Talk = (() => {
     autosize($("talkInput")); wireMic("talkMic", "talkInput");
   }
 
-  return { open, leave, away, returned, up, closeMenu, wire, skipAi };
+  return { open, leave, away, returned, up, closeMenu, changeUp, wire, skipAi };
 })();

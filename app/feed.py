@@ -11,7 +11,7 @@
   msgs    новые сообщения
   again   прежние, которые вернули после скрытия, и ответы на них: их слова у телефона уже стёрты
   states  {номер: {s, els}} — только изменившиеся
-  mine    {номер: {ask, off, gave}} — всё личное целиком, оно маленькое
+  mine    {номер: {ask, off, gave, swap}} — всё личное целиком, оно маленькое
   map     {people, moved, order: {positions, proposals, questions}, set: {id: мысль}}; чего нет в order — убрано
   cards   личные карточки целиком
 m=1 в запросе — у читателя карта со сведениями о смене позиций; права изменились — придёт вся карта.
@@ -20,7 +20,7 @@ m=1 в запросе — у читателя карта со сведениям
 import asyncio
 import json
 
-from . import cards, dialog_db as ddb
+from . import cards, change, dialog_db as ddb
 
 GROUPS = ("positions", "proposals", "questions")
 _snaps: dict[int, "Snap"] = {}
@@ -38,7 +38,8 @@ def blind_item(p: dict) -> dict:
         return p
 
     def calm(xs):
-        return [dict(a, convinced=0, gave=[], objections=calm(a["objections"]), examples=calm(a["examples"])) for a in xs]
+        return [dict(a, convinced=0, gave=[], objections=calm(a["objections"]), examples=calm(a["examples"]),
+                     **({"prior": [dict(p, objections=calm(p["objections"])) for p in a["prior"]]} if "prior" in a else {})) for a in xs]
     return dict(p, came=[], left=[], reasons=[], **{k: calm(p[k]) for k in ("for", "against", "if", "examples")})
 
 
@@ -53,6 +54,7 @@ class Snap:
     stance: dict                 # pid -> позиция
     asks: dict
     off: dict
+    swaps: dict                  # pid -> {сообщение: [что он исправил или сказал точнее]}
     gave: dict                   # pid -> {сообщение: доводы, которые он больше не защищает}
     cards: dict                  # pid -> строки карточек
     board: dict
@@ -75,6 +77,9 @@ class Snap:
         for mid, o in self.gave.get(pid, {}).items():
             if self.states[mid][0]["s"] != "hidden":
                 out.setdefault(mid, {})["gave"] = o
+        for mid, o in self.swaps.get(pid, {}).items():
+            if mid in self.states and self.states[mid][0]["s"] != "hidden":
+                out.setdefault(mid, {})["swap"] = o
         return out
 
     def states_for(self, pid: str, ids) -> dict:
@@ -190,6 +195,7 @@ async def _build(did: int, old: Snap | None) -> Snap:
                             "JOIN d_chat_els e ON e.id=x.el_id WHERE x.dialog_id=? AND e.active=1 ORDER BY l.rowid", (did,)):
         if l["msg_id"] in known:
             s.gave.setdefault(l["pid"], {}).setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
+    s.swaps = await change.marks(did)
     s.cards = {}
     for r in await ddb._all("SELECT * FROM d_chat_cards WHERE dialog_id=? AND status IN ('new','later') ORDER BY id", (did,)):
         s.cards.setdefault(r["pid"], []).append(r)

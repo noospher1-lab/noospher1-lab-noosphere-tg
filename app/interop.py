@@ -30,7 +30,7 @@ CONTEXT = {
     "project": {"@id": NOO + "project", "@type": "@id"}, "relation": NOO + "relation", "quote": NOO + "quote",
     "expressedBy": {"@id": NOO + "expressedBy", "@type": "@id", "@container": "@set"},
     "supporters": NOO + "supporters", "movedFrom": {"@id": NOO + "movedFrom", "@container": "@set"}, "count": NOO + "count",
-    "position": {"@id": NOO + "position", "@type": "@id"}, "undecided": NOO + "undecided", "firstAnswer": NOO + "firstAnswer",
+    "position": {"@id": NOO + "position", "@type": "@id"}, "undecided": NOO + "undecided", "priorWording": NOO + "priorWording", "firstAnswer": NOO + "firstAnswer",
     "generator": NOO + "generator", "schemaVersion": NOO + "schemaVersion", "graph": "@graph",
 }
 ROLE = {"position": "Belief", "question": "Question", "proposal": "Proposal"}
@@ -66,6 +66,9 @@ async def build(did: int) -> dict:
                          "project": iri("project"), "expressedBy": [iri("message", x) for x in e["msgs"] if x in seen], "supporters": e["people"], **more})
         for a in e.get("objections", []) + e.get("examples", []):
             add(a, SIDE[a["side"]], e["id"], a["side"])
+        for old in e.get("prior", []):          # отвечали на прежние слова автора
+            for a in old["objections"]:
+                add(a, SIDE[a["side"]], e["id"], a["side"], priorWording=old["text"])
 
     for p in m["positions"]:
         add(p, "Belief", **({"undecided": True} if p["undecided"] else {}),
