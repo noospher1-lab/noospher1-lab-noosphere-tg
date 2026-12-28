@@ -17,7 +17,7 @@ from . import alarm, config, dialog_db as ddb, facil, journal
 log = logging.getLogger("noo.guard")
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS d_chat_flag (       -- «Здесь личные данные»
+CREATE TABLE IF NOT EXISTS d_chat_flag (       -- «Пожаловаться»: адрес или контакт, решает бот
     msg_id     INTEGER NOT NULL,
     pid        TEXT NOT NULL,
     dialog_id  INTEGER NOT NULL,
@@ -25,7 +25,17 @@ CREATE TABLE IF NOT EXISTS d_chat_flag (       -- «Здесь личные да
     hour       INTEGER NOT NULL,
     PRIMARY KEY (msg_id, pid)
 );
+CREATE TABLE IF NOT EXISTS d_chat_report (     -- «Пожаловаться» на остальное: решает организатор
+    msg_id     INTEGER NOT NULL,
+    pid        TEXT NOT NULL,
+    dialog_id  INTEGER NOT NULL,
+    reason     TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    hour       INTEGER NOT NULL,
+    PRIMARY KEY (msg_id, pid, reason)
+);
 """
+REASONS = {"insult": "оскорбление", "threat": "угроза или призыв к насилию", "spam": "спам или реклама", "other": "другое"}
 FLAGS_HOUR, ENOUGH = 5, 3
 WHAT = {"phone": "телефон", "mail": "почта", "contact": "чей-то аккаунт", "address": "адрес"}
 _locks: dict[int, asyncio.Lock] = {}
@@ -107,7 +117,7 @@ def clean(thought: str, source: str) -> str:
     return thought
 
 
-# --- «Здесь личные данные» ------------------------------------------------------------------
+# --- «Сообщить: адрес или контакт» ------------------------------------------------------------------
 
 async def flag(did: int, pid: str, m: dict) -> str:
     """Жалоба не убирает сообщение сама: решает повторная проверка. private | none | wait | many"""
@@ -141,6 +151,23 @@ async def flag(did: int, pid: str, m: dict) -> str:
             alarm.tell(f"Обсуждение {did}: на сообщение №{m['id']} пожаловались {ENOUGH} человека, бот личного не нашёл. Посмотрите сами. Скрыть: /hide {did} {m['id']}")
         await journal.event(did, pid, "flag", msg=m["id"], verdict=v)
         return v
+
+
+async def report(did: int, pid: str, m: dict, reason: str, note: str) -> str:
+    """Жалоба организатору. Кто пожаловался, он не видит. sent | many"""
+    if await ddb._one("SELECT 1 FROM d_chat_report WHERE msg_id=? AND pid=? AND reason=?", (m["id"], pid, reason)):
+        return "sent"
+    now = int(time.time()) // 3600
+    n = await ddb._one("SELECT COUNT(*) AS n FROM d_chat_report WHERE dialog_id=? AND pid=? AND hour=?", (did, pid, now))
+    if n["n"] >= FLAGS_HOUR:
+        return "many"
+    was = await ddb._all("SELECT pid, reason FROM d_chat_report WHERE msg_id=?", (m["id"],))
+    await ddb._run("INSERT OR IGNORE INTO d_chat_report (msg_id, pid, dialog_id, reason, note, hour) VALUES (?,?,?,?,?,?)", (m["id"], pid, did, reason, note, now))
+    people = len({r["pid"] for r in was} | {pid})
+    if note or all(r["reason"] != reason for r in was) or people == ENOUGH and all(r["pid"] != pid for r in was):      # об одном и том же не частим
+        alarm.tell(f"Обсуждение {did}: жалоба на сообщение №{m['id']}: {REASONS[reason]}." + (f" Пишут: «{note}»." if note else "") +
+                   (f" Всего пожаловались: {people}." if people > 1 else "") + f"\n\n«{m['text'][:300]}»\n\nСкрыть: /hide {did} {m['id']}")
+    return "sent"
 
 
 # --- проба на настоящем ИИ: /checkup ----------------------------------------------------------

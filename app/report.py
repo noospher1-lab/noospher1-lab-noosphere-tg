@@ -4,7 +4,7 @@ import json
 import time
 from html import escape as h
 
-from . import chat, dialog_db as ddb, journal
+from . import chat, dialog_db as ddb, guard, journal
 
 SIDES = {"for": "довод за", "against": "довод против", "about": "к вопросу", "if": "условие", "problem": "проблема", "example": "пример", "false": "оспаривает основание",
          "offpoint": "оспаривает связь с выводом", "doubt": "возражение"}
@@ -95,18 +95,22 @@ async def build(d: dict) -> str:
             *[item(name(m["pid"]), m["text"]) for m in ignored])
 
     holds = [e for e in events if e["kind"] == "hold"]
+    told = await q("SELECT msg_id, reason, note FROM d_chat_report WHERE dialog_id=? ORDER BY rowid")
     section("holds", "Что останавливал бот", _table(["Что", "Раз"], [
         ["Проверено сообщений", sum(r["what"] == "check" and not r["err"] for r in ai)],
         ["Остановлено: адрес, контакт или личное", sum(e["data"].get("what") == "privacy" for e in holds)],
         ["«Изменить»: ИИ понял неправильно", sum(e["kind"] == "change" and e["data"].get("how") == "wrong" for e in events)],
         ["«Изменить»: больше так не считаю или передумал", sum(e["kind"] == "change" and e["data"].get("how") in ("drop", "moved") for e in events)],
         ["«Изменить»: скажу точнее", sum(e["kind"] == "change" and e["data"].get("how") == "reword" for e in events)],
-        ["Нажали «Здесь личные данные»", sum(e["kind"] == "flag" for e in events)],
+        ["Пожаловались: адрес или контакт", sum(e["kind"] == "flag" for e in events)],
         ["Из них бот скрыл сообщение", len({e["data"].get("msg") for e in events if e["kind"] == "flag" and e["data"].get("verdict") == "private"})],
         ["Остановлено: оскорбление", sum(e["data"].get("what") == "insult" for e in holds)],
         ["Приняли вариант бота", count("hold_fix")], ["Взялись править сами", count("hold_self")],
         ["Отправили оскорбление как есть", count("hold_force")], ["Нажали «Бот ошибся»", count("hold_wrong")]], {1}),
-        '<p class="hint">Тексты остановленных сообщений не сохраняются.</p>')
+        '<p class="hint">Тексты остановленных сообщений не сохраняются.</p>',
+        *(["<h3>Жалобы участников</h3>"] if told else []),
+        *[item(name(by_id[r["msg_id"]]["pid"]) + f", №{r['msg_id']}", by_id[r["msg_id"]]["text"], f"Жалоба: {guard.REASONS[r['reason']]}" + (f" — «{r['note']}»" if r["note"] else ""),
+               *(["Сообщение скрыто"] if by_id[r["msg_id"]]["state"] == "hidden" else [])) for r in told if r["msg_id"] in by_id])
 
     brought = [c for c in cards if c["kind"] in ("against", "question")]
     why = [c for c in cards if c["kind"] == "why"]

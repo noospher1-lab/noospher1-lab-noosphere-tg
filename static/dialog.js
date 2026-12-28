@@ -288,7 +288,7 @@ function show(name) {
   Talk.closeMenu();
   const inChat = x => TABS.includes(x) || SHEETS.has(x), sheet = SHEETS.has(name), was = S.screen;
   if (inChat(was) && !inChat(name)) Talk.leave();
-  if (was === "talk" && TABS.includes(name) && name !== "talk") Talk.away();
+  if (was === "talk" && inChat(name) && name !== "talk") Talk.away();      // и под листом лента должна остаться на месте
   if (TABS.includes(name)) S.tab = name;
   document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name && !(sheet && s.id === S.tab); });
   $("shade").hidden = !sheet;

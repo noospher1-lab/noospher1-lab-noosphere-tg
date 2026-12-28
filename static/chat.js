@@ -5,7 +5,7 @@
 
 const Talk = (() => {
   const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false, out: [], stuck: false,
-    seg: "pos", path: [], spots: [], mine: "waits", flags: new Map(), names: new Map(), top: 0, end: true };
+    seg: "pos", path: [], spots: [], mine: "waits", names: new Map(), top: 0, end: true };
   const list = () => $("talkMsgs"), pane = () => $("talkScroll");
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
@@ -344,7 +344,6 @@ const Talk = (() => {
     const c = inline();
     if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
     if (st.s === "pending") f.append(T.stuck ? el("span", { class: "only" }, m.mine ? "Ещё не разобрано: ИИ сейчас не отвечает. Разберём позже сами, писать заново не нужно." : "Ещё не разобрано") : el("span", { class: "reading" }, "ИИ читает"));
-    if (T.flags.has(m.id)) f.append(T.flags.get(m.id));
   }
 
   // --- нажали на сообщение: что с ним можно сделать ------------------------------------
@@ -366,9 +365,9 @@ const Talk = (() => {
       T.closed ? null : item("Ответить", () => setReply(m)),
       item("Скопировать", async () => { try { await navigator.clipboard.writeText(m.text); toast("Скопировано"); } catch (e) { toast("Не получилось скопировать. Зажмите текст и выделите его."); } }),
       fix && on.length ? item("Изменить", () => openChange(m, on)) : null,
-      m.mine ? null : item("Здесь личные данные", () => askFlag(m)),
+      item(m.mine ? "Убрать адрес или контакт" : "Пожаловаться", () => openReport(m), m.mine ? null : "danger"),
       el("span", { class: "num" }, `Сообщение №${m.id}`)].filter(Boolean));
-    $("ctx").hidden = false;
+    $("ctx").hidden = false; T.menuAt = pane().scrollTop;
     if (tg && S.screen === "talk") tg.BackButton.show();
     n.classList.add("held");
     const b = n.querySelector(".bub").getBoundingClientRect(), w = box.offsetWidth, h = box.offsetHeight;
@@ -505,21 +504,51 @@ const Talk = (() => {
     box.addEventListener("touchend", end); box.addEventListener("touchcancel", () => { dx = 0; end(); });
   }
 
-  /** Жалоба сама ничего не убирает: бот перечитает сообщение и скроет его, если там правда личное. */
-  function askFlag(m) {
-    const drop = () => { T.flags.delete(m.id); box.remove(); };
-    const box = el("div", { class: "flagbox" }), done = text => box.replaceChildren(el("span", { class: "only" }, text), el("button", { type: "button", onclick: drop }, "Понятно"));
-    const go = async () => {
-      box.replaceChildren(el("span", { class: "only" }, "Проверяем…"));
-      try {
-        const { verdict } = await api("/chat/flag", { method: "POST", wait: 60000, body: { id: m.id } });
-        done({ private: "Да, личное. Сообщение скрыто.", none: "Проверили: личных данных не нашли.", wait: "Проверка сейчас не отвечает. Организатору написали." }[verdict]);
-      } catch (e) { done(e.message); }
-    };
-    box.append(el("span", null, "Здесь адрес, телефон, чей-то аккаунт или имя частного человека?"),
-      el("button", { type: "button", onclick: go }, "Да, проверить"), el("button", { type: "button", onclick: drop }, "Нет"));
-    T.flags.set(m.id, box); foot(m.id);
-    box.scrollIntoView({ block: "nearest" });
+  // --- «Пожаловаться»: причины списком, как в Телеграме ----------------------------------------
+  // Сама жалоба ничего не убирает. Адрес и контакты бот перепроверяет и скрывает сразу, остальное решает организатор.
+
+  function openReport(m) {
+    T.ch = { m, on: [], steps: [] };
+    show("change");
+    step(m.mine ? personal : pickReason);
+  }
+
+  const about = () => el("p", { class: "chq" }, cut(T.ch.m.text, 160));
+
+  function pickReason() {
+    const say = (reason, name) => choice(name, null, e => sendReport({ reason }, [e.currentTarget]));
+    sheet("Пожаловаться", about(),
+      choice("Адрес, телефон или контакт", "Бот проверит сразу и скроет", () => step(personal)),
+      say("insult", "Оскорбление"), say("threat", "Угроза или призыв к насилию"), say("spam", "Спам или реклама"),
+      choice("Другое", "Напишу, что не так", () => step(otherReason)),
+      el("p", { class: "hint" }, "Кто пожаловался, никому не показываем."));
+  }
+
+  function personal() {
+    const ok = el("button", { class: "primary", type: "button" }, "Проверить и скрыть");
+    ok.onclick = () => { ok.textContent = "Проверяю…"; sendReport({ reason: "private" }, [ok]).finally(() => { ok.textContent = "Проверить и скрыть"; }); };
+    sheet(T.ch.m.mine ? "Убрать адрес или контакт" : "Адрес, телефон или контакт", about(),
+      el("p", null, "Бот перечитает сообщение. Если в нём адрес, телефон, чей-то аккаунт или имя частного человека, он скроет его от всех."), ok);
+  }
+
+  function otherReason() {
+    const t = el("textarea", { rows: 3, maxlength: 300, id: "chText", "aria-label": "Что не так", placeholder: "Что не так с этим сообщением?" });
+    const ok = el("button", { class: "primary", type: "button" }, "Отправить");
+    ok.onclick = () => t.value.trim() ? sendReport({ reason: "other", note: t.value.trim() }, [ok]) : t.focus();
+    sheet("Что не так?", about(), t, ok);
+    autosize(t);
+  }
+
+  async function sendReport(body, btns) {
+    btns.forEach(b => { b.disabled = true; });
+    const ch = T.ch;
+    try {
+      const { verdict } = await api("/chat/flag", { method: "POST", wait: 60000, body: Object.assign({ id: ch.m.id }, body) });
+      const said = { private: "Да, личное. Сообщение скрыто от всех.", none: "Проверили: адреса и контактов не нашли.", wait: "Проверка сейчас не отвечает. Организатору написали.", sent: "Спасибо. Организатор получит жалобу и решит, скрывать ли сообщение." }[verdict];
+      if (T.ch === ch && S.screen === "change") show("talk");
+      toast(said, 5000);
+    } catch (e) { toast(e.message, 5000); }
+    finally { btns.forEach(b => { b.disabled = false; }); }
   }
 
   async function keepArgument(id, btn) {
@@ -1040,7 +1069,8 @@ const Talk = (() => {
       $("qfull").hidden = !open; $("qbtn").setAttribute("aria-expanded", String(open));
     };
     $("ctx").onclick = e => { if (e.target === $("ctx")) closeMenu(); };
-    pane().addEventListener("scroll", closeMenu, { passive: true });
+    // доезжает прокрутка, начатая до нажатия, — это не повод закрыть меню: закрываем, только если лента правда уехала
+    pane().addEventListener("scroll", () => { if (!$("ctx").hidden && Math.abs(pane().scrollTop - T.menuAt) > 40) closeMenu(); }, { passive: true });
     $("firstLost").onclick = () => { $("firstInput").value = "Я пока не определился"; $("firstSend").onclick(); };
     pane().addEventListener("scroll", () => { if (atEnd()) $("talkDown").hidden = true; }, { passive: true });
     autosize($("talkInput")); wireMic("talkMic", "talkInput");

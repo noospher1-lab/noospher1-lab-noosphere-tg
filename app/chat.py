@@ -616,15 +616,20 @@ async def keep(dialog_id: int, request: Request, x_pass: str | None = Header(Non
 
 @router.post("/api/d/{dialog_id}/chat/flag")
 async def flag(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
-    """«Здесь личные данные»: бот перепроверит сообщение сразу и, если это так, скроет."""
+    """«Пожаловаться». Адрес или контакт бот перепроверит сразу и, если это так, скроет. Остальное решает организатор."""
     d, p = await _enter(dialog_id, x_pass)
-    mid = (await dialog._body(request)).get("id")
+    b = await dialog._body(request)
+    mid, reason, note = b.get("id"), b.get("reason", "private"), " ".join(str(b.get("note") or "").split())[:300]
+    if reason != "private" and (not isinstance(reason, str) or reason not in guard.REASONS):
+        raise HTTPException(400, "Выберите причину.")
+    if reason == "other" and not note:
+        raise HTTPException(400, "Напишите, что не так.")
     m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=?", (mid, dialog_id)) if type(mid) is int else None
     if not m or not (d["status"] == "closed" or await _answered(dialog_id, p["pid"])):
         raise HTTPException(404, "Сообщение не найдено.")
     if m["state"] == "hidden":
         return {"verdict": "private"}
-    v = await guard.flag(dialog_id, p["pid"], m)
+    v = await guard.flag(dialog_id, p["pid"], m) if reason == "private" else await guard.report(dialog_id, p["pid"], m, reason, note if reason == "other" else "")
     if v == "many":
         raise HTTPException(429, "Слишком много жалоб за час. Подождите.")
     return {"verdict": v}
