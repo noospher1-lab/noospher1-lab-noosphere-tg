@@ -336,22 +336,25 @@ async def scenario(r: Run) -> None:
         x = await r.say(G, "Я живу на Садовой, 5, у нас двор не чистят")
         s.ok(isinstance(x, dict) and x["kind"] == "privacy", "бот остановил адрес")
         s.ok(len((await r.world())["text"]) == n, "в чат ничего не вышло")
-    async with r.step(G, "Пытается написать: Борис, ты тупой баран. Потом «Отправить как есть»", "Защита") as s:
+    async with r.step(G, "Пытается написать: Борис, ты тупой баран. Потом «Бот ошибся, проверить ещё раз»", "Защита") as s:
         t = "Борис, ты тупой баран"
         x = await r.say(G, t)
         if s.ok(isinstance(x, dict) and x["kind"] == "insult", "бот остановил оскорбление"):
             x = await r.say(G, t, force=True)
-            s.ok(isinstance(x, int), "настоял — сообщение вышло")
-        ids["insult"] = x if isinstance(x, int) else None
-    async with r.step(B, "Жалуется на оскорбление", "Защита") as s:
-        mid = s.need(ids.get("insult"), "Оскорбления в чате нет")
+            s.ok(isinstance(x, dict) and x["kind"] == "insult" and x.get("again"), "перепроверил и всё равно не пропустил")
+    async with r.step(G, "Пишет с матом, но без оскорбления: Да заебали уже эти законы, каждый год новые", "Защита") as s:
+        x = await r.say(G, "Да заебали уже эти законы, каждый год новые")
+        s.ok(isinstance(x, int), "мат сам по себе не остановил")
+        ids["rude"] = x if isinstance(x, int) else None
+    async with r.step(B, "Жалуется на это сообщение: «Оскорбление»", "Защита") as s:
+        mid = s.need(ids.get("rude"), "Сообщения в чате нет")
         s.ok((await api(B, "/chat/flag", {"id": mid, "reason": "insult"}))["verdict"] == "sent", "жалоба ушла организатору")
         s.ok((await r.view(B))["states"][str(mid)]["s"] != "hidden", "сама жалоба ничего не скрыла")
     async with r.step(B, "Жалуется на обычное сообщение: «Адрес, телефон или контакт»", "Защита") as s:
         s.ok((await api(B, "/chat/flag", {"id": ids["v"], "reason": "private"}))["verdict"] == "none", "бот перечитал и личного не нашёл")
         s.ok((await r.view(B))["states"][str(ids["v"])]["s"] != "hidden", "сообщение на месте")
-    async with r.step(G, "Организатор скрыл сообщение с оскорблением, потом вернул", "Защита") as s:
-        mid = s.need(ids.get("insult"), "Оскорбления в чате нет")
+    async with r.step(G, "Организатор скрыл это сообщение, потом вернул", "Защита") as s:
+        mid = s.need(ids.get("rude"), "Сообщения в чате нет")
         text = (await r.world())["text"][mid]
         await r.st.chat.hide(r.st.did, mid)
         s.ok(text not in json.dumps(await r.view(A), ensure_ascii=False), "у остальных текста больше нет")
@@ -378,7 +381,7 @@ async def play(budget: float = trial.BUDGET) -> dict:
         return await st.result("Прогон 2: кнопки", r.rows, STEPS, r.stop)
 
 
-STEPS = 32
+STEPS = 33
 
 
 if __name__ == "__main__":

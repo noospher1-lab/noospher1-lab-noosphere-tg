@@ -22,14 +22,19 @@ CREATE TABLE IF NOT EXISTS d_chat_cards (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     dialog_id  INTEGER NOT NULL,
     pid        TEXT NOT NULL,                  -- кому
-    kind       TEXT NOT NULL,                  -- against | question | why | reply | still: ваш ответ ещё подходит?
+    kind       TEXT NOT NULL,                  -- against | question | why | reply | still: ваш ответ ещё подходит? | fix: исправить вашу мысль?
     el_id      INTEGER,                        -- довод или вопрос на карте
     msg_id     INTEGER,                        -- reply: чем именно ответили
     at_msg     INTEGER,                        -- своё сообщение, после которого пришла
     status     TEXT NOT NULL DEFAULT 'new'     -- new | later | answered | agreed | skipped
 );
 DROP INDEX IF EXISTS d_chat_cards_el;
-CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_one ON d_chat_cards (dialog_id, pid, el_id) WHERE kind NOT IN ('reply','still');
+DROP INDEX IF EXISTS d_chat_cards_one;
+CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_own ON d_chat_cards (dialog_id, pid, el_id) WHERE kind NOT IN ('reply','still','fix');
+CREATE TABLE IF NOT EXISTS d_chat_fix (       -- карточка fix: «я не это говорил». Новые слова ждут, пока автор согласится
+    card_id    INTEGER PRIMARY KEY,
+    text       TEXT NOT NULL
+);
 CREATE UNIQUE INDEX IF NOT EXISTS d_chat_cards_msg ON d_chat_cards (dialog_id, pid, msg_id) WHERE kind='reply';
 CREATE TABLE IF NOT EXISTS d_chat_clash (     -- два довода, которые прямо спорят друг с другом
     dialog_id  INTEGER NOT NULL,
@@ -333,6 +338,12 @@ async def _view(b: Board, r: dict) -> dict | None:
         return {"id": r["id"], "kind": "still", "status": r["status"], "at": r["at_msg"], "el": e["id"], "text": e["text"], "yours": "", "was": old["text"],
                 "now": new["text"], "target": new["id"], "fits": change.fits(old, new), "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]},
                 "answers": [], "agree": False, "moves": []}
+    if r["kind"] == "fix":
+        src, now = await b.message(r["msg_id"]), await ddb._one("SELECT text FROM d_chat_fix WHERE card_id=?", (r["id"],))
+        if not e or not src or not now or not b.said(e["id"]) or (b.pid, e["id"]) in b.dropped:
+            return None
+        return {"id": r["id"], "kind": "fix", "status": r["status"], "at": r["at_msg"], "el": e["id"], "text": now["text"], "yours": "", "was": e["text"], "now": now["text"],
+                "msg": {"id": src["id"], "nick": src["nick"], "text": src["text"]}, "answers": [], "agree": False, "moves": []}
     if r["kind"] == "reply":
         src = await b.message(r["msg_id"])
         if e and b.pid in b.people(e["id"]):
@@ -361,6 +372,13 @@ async def one(did: int, pid: str, cid) -> dict | None:
     r = await ddb._one("SELECT * FROM d_chat_cards WHERE id=? AND dialog_id=? AND pid=? AND status IN ('new','later')",
                        (cid, did, pid)) if type(cid) is int else None
     return await _view(await Board.load(did, pid), r) if r else None
+
+
+async def offer_fix(did: int, pid: str, mid: int, el: int, text: str) -> None:
+    """Человек сказал, что его поняли не так. Слова на карте меняет только он сам: спрашиваем."""
+    await ddb._run("DELETE FROM d_chat_cards WHERE dialog_id=? AND pid=? AND el_id=? AND kind='fix'", (did, pid, el))
+    cid = await ddb._run("INSERT INTO d_chat_cards (dialog_id, pid, kind, el_id, msg_id, at_msg) VALUES (?,?,'fix',?,?,?)", (did, pid, el, mid, mid))
+    await ddb._run("INSERT OR REPLACE INTO d_chat_fix (card_id, text) VALUES (?,?)", (cid, text))
 
 
 async def close(cid: int, status: str) -> None:
@@ -404,7 +422,7 @@ async def take(did: int, pid: str, el) -> dict | None:
     b = await Board.load(did, pid)
     if type(el) is not int or el not in await candidates(b) or not await _add(did, pid, "against", el=el):
         return None
-    r = await ddb._one("SELECT * FROM d_chat_cards WHERE dialog_id=? AND pid=? AND el_id=? AND kind NOT IN ('reply','still')", (did, pid, el))
+    r = await ddb._one("SELECT * FROM d_chat_cards WHERE dialog_id=? AND pid=? AND el_id=? AND kind NOT IN ('reply','still','fix')", (did, pid, el))
     return await _view(b, r)
 
 

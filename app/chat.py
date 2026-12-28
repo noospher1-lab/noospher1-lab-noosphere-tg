@@ -5,7 +5,7 @@
   ни карты, только число ответивших: чужое мнение не должно подсказать своё.
 - Перед отправкой быстрая модель смотрит, нет ли в тексте личных данных и личного
   оскорбления, и предлагает правку. Личные данные (свои или чужие) не проходят совсем:
-  сообщения не удаляются. Оскорбление человек может отправить как есть. Мат не повод.
+  сообщения не удаляются. Оскорбление тоже не проходит: можно поправить или попросить перепроверить. Мат не повод.
   Проверка не ответила дважды — сообщение не уходит, текст остаётся у человека.
 - У человека одна позиция на вопрос, и меняет её только он сам (stance.py).
 - Потом сильная модель раскладывает новые сообщения по карте: ответы на вопрос,
@@ -367,6 +367,19 @@ async def check(did: int, pid: str, text: str) -> dict | None:
     raise HTTPException(503, "Проверка на личные данные сейчас не отвечает. Попробуйте позже.")
 
 
+async def _held(did: int, pid: str, text: str, doubt: bool) -> dict | None:
+    """Что мешает отправить. doubt — человек сказал «бот ошибся»: оскорбление перепроверяет модель посильнее."""
+    held = await check(did, pid, text)
+    if not held or held["kind"] != "insult" or not doubt:
+        return held
+    try:
+        held = await asyncio.wait_for(guard.judge(did, text, again=True), config.FLAG_TIMEOUT)
+    except Exception as e:
+        log.warning("перепроверка оскорбления не вышла: %s", type(e).__name__)
+        raise HTTPException(503, "Перепроверка сейчас не отвечает. Попробуйте позже или поправьте текст.")
+    return dict(held, again=True) if held else None
+
+
 @router.post("/api/d/{dialog_id}/chat")
 async def send(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
     d, p = await _enter(dialog_id, x_pass)
@@ -404,8 +417,8 @@ async def _publish(d: dict, p: dict, b: dict, text: str, parent, key: str) -> di
             raise HTTPException(400, "Этих слов нет в исходном сообщении. Выделите кусок ещё раз.")
     card = await cards.one(dialog_id, p["pid"], b.get("card")) if parent is not None else None
     await _limit(dialog_id, p["pid"])
-    held = await check(dialog_id, p["pid"], text)
-    if held and (held["kind"] != "insult" or b.get("force") is not True):     # личные данные не проходят и с force
+    held = await _held(dialog_id, p["pid"], text, b.get("force") is True)
+    if held:
         return {"held": held}
     if parent is not None:
         await cards.answered(dialog_id, p["pid"], parent)
@@ -455,12 +468,30 @@ async def card(dialog_id: int, request: Request, x_pass: str | None = Header(Non
         elif c and act == "unfit" and c["kind"] == "still":
             await change.no_longer_fits(dialog_id, p["pid"], c)
             ok = True
+        elif c and act == "fix" and c["kind"] == "fix":
+            ok = await _fix(dialog_id, p["pid"], c)
         elif c and act == "agree" and c["agree"]:
             ok = await cards.agree(dialog_id, p["pid"], c, b.get("to"), b.get("drop") is True)
     if not ok:
         raise HTTPException(409, "Эта карточка уже неактуальна.")
     bump(dialog_id)
     return {"ok": True, **({"card": got} if got else {})}
+
+
+async def _fix(did: int, pid: str, card: dict) -> bool:
+    """«Да, исправить»: на карте встают новые слова автора. Вернуть можно, как после «Скажу точнее»."""
+    async with _locks.setdefault(did, asyncio.Lock()):
+        e = await ddb._one("SELECT * FROM d_chat_els WHERE id=? AND active=1", (card["el"],))
+        m = await ddb._one("SELECT m.* FROM d_chat m JOIN d_chat_links l ON l.msg_id=m.id WHERE l.el_id=? AND m.dialog_id=? AND m.pid=? ORDER BY m.id DESC LIMIT 1", (card["el"], did, pid))
+        if not e or not m or e["text"] == MASK:
+            return False
+        new = await change.replace(did, pid, m, e["id"], card["now"], (e["type"], e["parent_id"], e["side"]), "reword", card["at"])
+        if not new:
+            return False
+        await ddb._run("UPDATE d_chat SET state='linked' WHERE id=? AND state='ignored'", (card["at"],))
+    await cards.close(card["id"], "answered")
+    await journal.event(did, pid, "change", how="fix", msg=m["id"], el=e["id"], was=e["text"], now=new)
+    return True
 
 
 @router.post("/api/d/{dialog_id}/chat/detach")
@@ -589,8 +620,8 @@ async def change_(dialog_id: int, request: Request, x_pass: str | None = Header(
         raise HTTPException(400, "Слова те же. Напишите, как правильно.")
     if how == "reword":
         await _limit(dialog_id, pid)
-    held = await check(dialog_id, pid, text)
-    if held and (held["kind"] != "insult" or b.get("force") is not True):
+    held = await _held(dialog_id, pid, text, b.get("force") is True)
+    if held:
         return {"held": held}
     async with _locks.setdefault(dialog_id, asyncio.Lock()):       # не под руку ИИ, который сейчас раскладывает
         if not await ddb._one("SELECT 1 FROM d_chat_links WHERE msg_id=? AND el_id=?", (m["id"], e["id"])):
@@ -897,8 +928,10 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
             after = {"after": {"id": prev["id"], "who": who(prev["pid"]), "text": prev["text"][:300], "elements": [x["el_id"] for x in on if x["el_id"] in els]}}
         else:
             after = {}
+        own = [r["id"] for r in await ddb._all("SELECT DISTINCT e.id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id JOIN d_chat_els e ON e.id=l.el_id WHERE c.dialog_id=? "
+                                               "AND c.pid=? AND c.id<? AND e.type<>'position' AND e.active=1 ORDER BY e.id", (did, m["pid"], m["id"])) if r["id"] in els]
         items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, **after, "text": m["text"],
-                      "position_now": st["el_id"] if st else None, "brought": await cards.seen(did, m["pid"]), **({"position_unchanged": True} if m["keep"] else {})})
+                      "position_now": st["el_id"] if st else None, "mine": own, "brought": await cards.seen(did, m["pid"]), **({"position_unchanged": True} if m["keep"] else {})})
     must = {i for m in items for i in (m["reply_to"] or {}).get("elements", []) + m.get("after", {}).get("elements", []) + [(m["reply_to"] or {}).get("about")] if i}
     must |= {r["el_id"] for m in new for r in await ddb._all("SELECT DISTINCT l.el_id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id "
                                                              "WHERE c.dialog_id=? AND c.pid=?", (did, m["pid"]))}
@@ -967,12 +1000,17 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
             picks[it["id"]] = [x for x in it["clashes"] if isinstance(x, dict)][:3] if isinstance(it.get("clashes"), list) else []
             asks[it["id"]] = it.get("question")
     for m in new:
-        got, saying = [], m["text"]
+        got, saying, better = [], m["text"], []
         for x in places.get(m["id"], []):
             eid, kind = None, x.get("new")
             if kind is None:
                 e = el(x.get("element"))
                 eid = e["id"] if e and e["text"] != MASK else None       # чужое скрытое никому не приписываем
+            elif kind == "fix":
+                e, words = el(x.get("element")), guard.clean(" ".join(str(x.get("text") or "").split()), saying)[:160]
+                if e and e["type"] != "position" and e["text"] != MASK and len(words) > 2 and words.lower() != e["text"].lower():
+                    better.append((e["id"], words))
+                continue
             elif kind == "undecided":
                 eid = next((e["id"] for e in els.values() if e["type"] == "position" and e["side"] == "none"), None) or \
                     await add("position", UNDECIDED, side="none")
@@ -1018,6 +1056,9 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
             await stance.take(did, m["pid"], m["id"])
         if got and not again:
             done.append(m)
+        for eid, words in [] if again else better[:1]:
+            if await ddb._one("SELECT 1 FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id WHERE l.el_id=? AND c.dialog_id=? AND c.pid=? AND c.id<?", (eid, did, m["pid"], m["id"])):
+                await cards.offer_fix(did, m["pid"], m["id"], eid, words)       # поправить можно только свои слова
     for mid, xs in picks.items():
         found = []
         for x in xs:

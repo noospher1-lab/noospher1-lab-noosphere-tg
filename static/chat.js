@@ -649,6 +649,15 @@ const Talk = (() => {
           btn("link small", "Назад", () => { T.agreeing = null; redraw(c); })));
       return box;
     }
+    if (c.kind === "fix") {
+      box.append(el("b", null, "Исправить вашу мысль на карте?"),
+        el("div", { class: "chq" }, el("span", { class: "meta" }, "Сейчас"), el("s", null, c.was), el("span", { class: "meta" }, "Будет"), el("p", null, c.now)),
+        el("div", { class: "acts two" },
+          btn("primary", "Да, исправить", async () => { if (await cardAct({ id: c.id, act: "fix" }, box)) toast("На карте теперь новые слова"); }),
+          btn("secondary", "Нет, оставить", () => cardAct({ id: c.id, act: "skip" }, box))),
+        el("p", { class: "only" }, "Это видите только вы. Пока вы не решили, на карте прежние слова."));
+      return box;
+    }
     if (c.kind === "still") {
       box.append(...[el("b", null, `${c.msg.nick} уточнил свои слова. Ваш ответ ещё подходит?`),
         el("div", { class: "chq" }, el("span", { class: "meta" }, "Было"), el("s", null, c.was), el("span", { class: "meta" }, "Стало"), el("p", null, c.now)),
@@ -820,7 +829,7 @@ const Talk = (() => {
     haptic("warning");
     const box = $(boxId), input = $(inputId);
     box.replaceChildren(...[
-      el("b", null, h.kind === "privacy" ? "Это не отправить: адреса, контакты и личное в чат не пишем" : "Стоп. Это оскорбление, до сути могут не дочитать"),
+      el("b", null, h.kind === "privacy" ? "Это не отправить: адреса, контакты и личное в чат не пишем" : h.again ? "Проверили ещё раз: это всё-таки оскорбление" : "Это не отправить: здесь оскорбление человека"),
       h.why ? el("p", null, h.why) : null,
       h.kind === "privacy" ? el("p", null, h.fix ? "Сообщения в чате не удаляются, поэтому личное лучше обобщить. Например, так:" : "Сообщения в чате не удаляются. Уберите личное и отправьте снова.") : null,
       h.fix ? el("p", { class: "fix" }, h.fix) : null,
@@ -828,9 +837,9 @@ const Talk = (() => {
         h.fix ? el("button", { class: "primary", type: "button", onclick: () => {
           track("hold_fix"); input.value = h.fix; input.dispatchEvent(new Event("input")); again(true);
         } }, "Отправить так") : null,
-        el("button", { class: "secondary", type: "button", onclick: () => { track("hold_self"); box.hidden = true; input.focus(); } }, "Поправлю сам"),
-        h.kind !== "insult" ? null : el("button", { class: "secondary", type: "button", onclick: () => { track("hold_force"); again(true); } }, "Оставить как есть")),
-      el("button", { class: "link small", type: "button", onclick: e => { track("hold_wrong"); e.target.replaceWith(el("span", { class: "only" }, "Отметили. Сам текст команда не видит.")); } }, "Бот ошибся, здесь этого нет")].filter(Boolean));
+        el("button", { class: "secondary", type: "button", onclick: () => { track("hold_self"); box.hidden = true; input.focus(); } }, "Поправлю сам")),
+      h.kind === "insult" ? (h.again ? null : el("button", { class: "link small", type: "button", onclick: e => { track("hold_wrong"); e.target.replaceWith(el("span", { class: "only" }, "Проверяем ещё раз…")); again(true); } }, "Бот ошибся, проверить ещё раз")) :
+        el("button", { class: "link small", type: "button", onclick: e => { track("hold_wrong"); e.target.replaceWith(el("span", { class: "only" }, "Отметили. Сам текст команда не видит.")); } }, "Бот ошибся, здесь этого нет")].filter(Boolean));
     box.hidden = false;
   }
 

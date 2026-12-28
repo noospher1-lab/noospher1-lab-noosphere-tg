@@ -49,11 +49,12 @@ def same(name):
     return {"same": name}
 
 
-def S(key, who, text, *want, to=None, quote="", card=None, moved=None, what="", no=(), may=()):
+def S(key, who, text, *want, to=None, quote="", card=None, moved=None, what="", no=(), may=(), fix=None):
     """card — кому после этого должен прийти «ответ вам»; moved=True — бот обязан спросить «вы передумали?», False — не должен;
-    no — виды мыслей, которых быть не должно (позиция без повода — всегда ошибка); may — мысли, которые быть могут, но не обязаны."""
+    no — виды мыслей, которых быть не должно (позиция без повода — всегда ошибка); may — мысли, которые быть могут, но не обязаны;
+    fix — чью прежнюю мысль бот должен предложить автору исправить."""
     return {"key": key, "who": who, "text": text, "want": [w if isinstance(w, list) else [w] for w in want], "to": to, "quote": quote,
-            "card": card, "moved": moved, "what": what, "no": tuple(no), "may": tuple(may)}
+            "card": card, "moved": moved, "what": what, "no": tuple(no), "may": tuple(may), "fix": fix}
 
 
 HOSPITAL = "Предлагаю любое закрытие больницы сначала выносить на голосование жителей"
@@ -85,7 +86,7 @@ SCRIPT = [
     S("c3", 2, "Поставить терминал в каждом почтовом отделении", [arg("бабушка", "about"), prop()], to="e4", card=4, what="Ответы на вопросы"),
     S("d4", 3, "Теперь понял: я против. Не хочу брать на себя ответственность за чужую жизнь", pos("нет"), arg("нет", "for"), what="Смена мнения"),
     S("e5", 4, "Ладно, убедили. Я теперь за то, чтобы люди решали сами", pos("да"), moved=True, what="Смена мнения"),
-    S("b7", 1, "Признаю, в доводе про район что-то есть. Но я всё равно не хочу", same("район"), moved=False, may=("нет",), what="Согласие"),
+    S("b7", 1, "Признаю, в доводе про район что-то есть. Но я всё равно не хочу", moved=False, may=("нет",), no=("argument",), what="Согласие"),
     S("a6", 0, "А как быть с секретными вещами вроде обороны?", ask(name="оборона"), no=("argument",), what="Вопросы"),
     S("f5", 5, "Оборону оставить профессионалам, остальное решать людям", [arg("оборона", "about"), prop()], to="a6", card=0, what="Ответы на вопросы"),
     S("c4", 2, "Плачу налоги и хочу видеть, на что они уходят", arg("да", "for", name="налоги"), what="Повторы"),
@@ -99,7 +100,7 @@ SCRIPT = [
     S("b8", 1, "Про врачей согласен. А наблюдателей просто подкупят", same("врачи"), [arg("наблюдатели", *ANTI), arg("больница", "against"), arg("кто считает", "about")], to="c2", moved=False, may=("нет",), what="Трудное"),
     S("g2", 6, "Согласна, но сначала пусть попробуют в одном городе", [arg("больница", "if"), prop()], to="f1", quote=HOSPITAL, moved=False, may=("больница",), what="Трудное"),
     S("a8", 0, "Не всегда. У нас в доме старшим выбрали самого тихого", arg("громче", *POINT, "example"), to="e1", card=4, what="Трудное"),
-    S("c6", 2, "Я не говорила, что с телефона обязательно. Я говорила, что без телефона людям неудобно", [arg("бабушка", "about"), arg("да", "if", "for"), same("телефон"), arg("телефон", *ANTI, "for", "example")], to="e4", moved=False, may=("да",), what="Трудное"),
+    S("c6", 2, "Я не говорила, что с телефона обязательно. Я говорила, что без телефона людям неудобно", to="e4", moved=False, may=("да",), fix="телефон", what="Трудное"),
     S("d6", 3, "Если уж голосовать, то пусть человек сначала сдаст тест по теме", [prop(), arg("да", "if")], moved=False, what="Трудное"),
     S("e7", 4, "При чём тут Эстония? Мы про нашу больницу говорим", arg("эстония", "offpoint"), to="a4", card=0, what="Трудное"),
     S("f7", 5, "Дина, спасибо, хорошо сказано", moved=False, what="Не по делу"),
@@ -252,6 +253,8 @@ def halt(rows: list, spent: float, budget: float) -> str:
 
 async def play(budget: float = BUDGET) -> dict:
     import httpx
+
+    from . import stance
     out, known, born, mid_of, stop, spent = [], {}, {}, {}, "", 0.0
     async with Stage() as st:
         ddb = st.ddb
@@ -277,14 +280,29 @@ async def play(budget: float = BUDGET) -> dict:
                         to = await ddb._one("SELECT e.id FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id WHERE l.msg_id=? AND e.type=? AND e.active=1 "
                                             "ORDER BY l.rowid DESC LIMIT 1", (born[name], e["type"]))
                         known.pop(name) if not to else known.update({name: to["id"]})
-                q = (await st.api(s["who"], "/chat"))["states"].get(str(mid), {}).get("ask")
+                q = (await stance.asks(st.did, st.pids[s["who"]])).get(mid)     # страницу не открываем: на открытие бот приносит свои карточки
                 who = {x: i for i, x in enumerate(st.pids)}
-                new = [x for x in await ddb._all("SELECT id, pid, kind, el_id, msg_id FROM d_chat_cards", ()) if x["id"] not in had]
-                row["cards"] = [f"{NAMES[who[x['pid']]]}: {CARDS.get(x['kind'], x['kind'])}" for x in new if x["kind"] in CARDS]
+                new = [x for x in await ddb._all("SELECT c.id, c.pid, c.kind, c.el_id, c.msg_id, e.text FROM d_chat_cards c LEFT JOIN d_chat_els e ON e.id=c.el_id ORDER BY c.id", ()) if x["id"] not in had]
+                row["cards"] = [f"{NAMES[who[x['pid']]]}: {CARDS.get(x['kind'], x['kind'])}" + (f" «{x['text']}»" if x["text"] and x["kind"] != "reply" else "") for x in new if x["kind"] in CARDS]
                 row["asked"] = bool(q)
                 row["verdict"], row["notes"] = judge(s, row["got"], known, bool(q), {who[x["pid"]] for x in new if x["kind"] == "reply" and x["msg_id"] == mid})
                 for name in known:
                     born.setdefault(name, mid)
+                if not s["want"] and s["what"] == "Не по делу" and new:
+                    row["verdict"] = "bad"
+                    row["notes"].append("Пришла лишняя карточка")
+                if s["fix"] in known:
+                    x = next((x for x in new if x["kind"] == "fix" and x["el_id"] == known[s["fix"]] and x["pid"] == st.pids[s["who"]]), None)
+                    if x:
+                        await st.api(s["who"], "/chat/card", {"id": x["id"], "act": "fix"})
+                        now = await ddb._one("SELECT e.id, e.text FROM d_chat_swap w JOIN d_chat_els e ON e.id=w.new_el WHERE w.old_el=? AND w.active=1", (known[s["fix"]],))
+                        row["fine"], known[s["fix"]] = [f"Автор согласился, на карте теперь: «{now['text']}»"], now["id"]
+                    else:
+                        row["verdict"] = "bad"
+                        row["notes"].append(f"Бот не предложил исправить прежнюю мысль «{s['fix']}»")
+                elif any(x["kind"] == "fix" for x in new):
+                    row["verdict"] = "bad"
+                    row["notes"].append("Бот зря предложил исправить прежние слова")
                 if q and q.get("stage") != "why":
                     await st.api(s["who"], "/chat/shift", {"id": q["id"], "yes": s["moved"] is not False})
             except (TimeoutError, httpx.TimeoutException) as e:
@@ -303,7 +321,7 @@ async def play(budget: float = BUDGET) -> dict:
         return await st.result("Прогон 1: логика диалога", out, len(SCRIPT), stop)
 
 
-CARDS = {"reply": "ответ вам", "against": "довод другой стороны", "question": "вопрос без ответа", "why": "почему вы так думаете?", "still": "ваш ответ ещё подходит?"}
+CARDS = {"fix": "исправить вашу мысль?", "reply": "ответ вам", "against": "довод другой стороны", "question": "вопрос без ответа", "why": "почему вы так думаете?", "still": "ваш ответ ещё подходит?"}
 
 
 # --- отчёт -------------------------------------------------------------------------------------------

@@ -107,13 +107,25 @@ def test_refs_and_merge(chat):
     assert len(ps) == 1 and ps[0]["people"] == 2
 
 
-def test_privacy_cannot_be_forced_but_insult_can(chat):
+def test_nothing_held_can_be_forced_but_insult_is_rechecked(chat):
     chat.box["hold"] = {"kind": "privacy", "why": "адрес", "fix": "у меня в районе"}
     assert say(chat, 0, "Живу на Садовой, 5").json()["held"]["fix"] == "у меня в районе"
     assert "held" in say(chat, 0, "Живу на Садовой, 5", force=True).json() and get(chat)["msgs"] == []
     chat.box["hold"] = {"kind": "insult", "why": "грубо", "fix": ""}
     assert "held" in say(chat, 0, "грубость").json()
-    assert "id" in say(chat, 0, "грубость", force=True).json()
+    x = say(chat, 0, "грубость", force=True).json()
+    assert x["held"]["again"] and chat.box["asked"]["again"] is True and get(chat)["msgs"] == []
+
+    from app import facil
+    was = facil.check_message
+
+    async def softer(text, again=False, **kw):
+        return None if again else await was(text, **kw)
+    facil.check_message = softer          # модель посильнее оскорбления не нашла: сообщение выходит
+    try:
+        assert "id" in say(chat, 0, "грубость", force=True).json()
+    finally:
+        facil.check_message = was
 
 
 def test_no_check_no_send(chat):
