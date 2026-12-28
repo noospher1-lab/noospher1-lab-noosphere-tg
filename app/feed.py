@@ -38,7 +38,7 @@ def blind_item(p: dict) -> dict:
         return p
 
     def calm(xs):
-        return [dict(a, convinced=0, gave=[], objections=calm(a["objections"]), examples=calm(a["examples"]),
+        return [dict({k: v for k, v in a.items() if k != "inside"}, convinced=0, gave=[], objections=calm(a["objections"]), examples=calm(a["examples"]),
                      **({"prior": [dict(p, objections=calm(p["objections"])) for p in a["prior"]]} if "prior" in a else {})) for a in xs]
     return dict(p, came=[], left=[], reasons=[], **{k: calm(p[k]) for k in ("for", "against", "if", "examples")})
 

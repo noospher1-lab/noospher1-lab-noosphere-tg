@@ -215,6 +215,8 @@ async def build_map(did: int) -> dict:
     def out(e):
         return {**({"own": True} if e["id"] in own else {}), **({"prior": pr} if (pr := prior(e)) else {}), "id": e["id"], "text": e["text"], "people": len(who.get(e["id"], ())), "msgs": msgs.get(e["id"], []),
                 "convinced": len(won.get(e["id"], ())), "gave": left_for(e["id"]), "side": e["side"],
+                # возражает против позиции, а сам в ней: без этого не понять, откуда «против», если все «за»
+                **({"inside": k} if e["side"] == "against" and (k := sum(st["now"].get(x) == e["parent_id"] for x in who.get(e["id"], ()))) else {}),
                 "examples": [out(a) for a in under(e) if a["side"] == "example"],
                 "objections": [out(a) for a in under(e) if a["side"] in TO_ARGUMENT] if e["type"] == "argument" else []}
 

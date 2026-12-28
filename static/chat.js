@@ -851,8 +851,17 @@ const Talk = (() => {
   const moves = p => [...p.came.map(x => `${plural(x.n, "Пришёл", "Пришли", "Пришли")} ${x.n} из «${short(x.id)}»`),
     ...p.left.map(x => `${plural(x.n, "Ушёл", "Ушли", "Ушли")} ${x.n} в «${short(x.id)}»`)];
 
+  /** Возражает против позиции, хотя сам в ней. Только число. */
+  const inside = a => !a.inside ? "" : `, ${a.inside === a.people ? "" : `из них ${a.inside} — `}позиция «${short(T.els.get(a.id).chip)}»`;
+
+  /** «Доводы: 4 за, 2 против». */
+  const tally = p => {
+    const xs = [["за", p.for], ["против", p.against], ["с условием", p.if]].filter(x => x[1].length).map(x => `${x[1].length} ${x[0]}`);
+    return xs.length ? "Доводы: " + xs.join(", ") : "Причин пока не назвали";
+  };
+
   function meta(a) {
-    const parts = [a.people ? people(a.people) : null, a.objections && a.objections.length ? num(a.objections.length, "возражение", "возражения", "возражений") : null, a.own ? "слова автора" : null,
+    const parts = [a.people ? people(a.people) + inside(a) : null, a.objections && a.objections.length ? num(a.objections.length, "возражение", "возражения", "возражений") : null, a.own ? "слова автора" : null,
       a.examples && a.examples.length ? num(a.examples.length, "пример", "примера", "примеров") : null].filter(Boolean);
     return [parts.length ? el("span", { class: "meta" }, parts.join(" · ")) : null, a.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(a.convinced)}`) : null];
   }
@@ -894,12 +903,12 @@ const Talk = (() => {
     const ps = [...m.positions].sort((a, b) => a.undecided - b.undecided || b.people - a.people || a.id - b.id), top = Math.max(1, m.people);
     body.replaceChildren(...(ps.length ? [
       ...ps.map(p => {
-        const nm = T.names.get(p.id), why = p.for.length + p.against.length + p.if.length;
+        const nm = T.names.get(p.id);
         return el("button", { class: "pos" + (p.undecided ? " lost" : "") + (p.people ? "" : " empty"), type: "button", "data-el": p.id, onclick: () => into(p.id) },
           el("div", { class: "ptop" }, el("b", null, nm.head), el("span", { class: "n" }, p.people)),
           nm.rest ? el("span", { class: "rest" }, nm.rest[0].toUpperCase() + nm.rest.slice(1)) : null,
           el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
-          el("span", { class: "meta" }, [p.undecided ? null : why ? num(why, "довод", "довода", "доводов") : "причин пока не назвали", ...moves(p)].filter(Boolean).join(" · ")));
+          el("span", { class: "meta" }, [p.undecided ? null : tally(p), ...moves(p)].filter(Boolean).join(" · ")));
       }),
       el("p", { class: "hint foot" }, `В чате ${people(m.people)}. ` + (m.moved ? `${plural(m.moved, "Передумал", "Передумали", "Передумали")}: ${m.moved}. ` : "") + "Мысли раскладывает ИИ и может ошибиться. Если вас поняли не так, нажмите на своё сообщение в чате и выберите «Изменить».")] :
       [blank("Карта пока пустая", "Она растёт сама, когда люди пишут в чат.")]));
@@ -920,7 +929,7 @@ const Talk = (() => {
     if (e.type === "pos") out.push(el("p", { class: "count" }, el("b", null, x.people), ` из ${T.map.people} в чате`), ...moves(x).map(t => el("span", { class: "gave" }, t)),
       x.reasons.length ? el("details", { class: "why" }, el("summary", null, "Почему передумали"), x.reasons.map(r => el("p", null, r.text))) : null);
     else if (e.type === "prop") out.push(...gave(x), el("p", { class: "count" }, el("b", null, x.people), " " + plural(x.people, "поддерживает", "поддерживают", "поддерживают")));
-    else if (e.type === "arg") out.push(...gave(x), el("p", { class: "count" }, x.people ? [el("b", null, x.people), " " + plural(x.people, "человек так считает", "человека так считают", "человек так считают")] : "Сейчас за этим никто не стоит"),
+    else if (e.type === "arg") out.push(...gave(x), el("p", { class: "count" }, x.people ? [el("b", null, x.people), " " + plural(x.people, "человек так считает", "человека так считают", "человек так считают") + inside(x)] : "Сейчас за этим никто не стоит"),
       x.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(x.convinced)}`) : null);
     out.push(part(x.problem, "Какую проблему решает"), part(x.for, e.lost ? "Чего не хватает, чтобы решить" : e.type === "pos" ? "Почему" : "За", "for"), part(x.against, "Против", "against"),
       part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), part(x.examples, "Примеры"),

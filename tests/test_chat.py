@@ -380,6 +380,25 @@ def test_change_of_mind_needs_consent(chat):
     assert {p["text"]: p for p in s["map"]["positions"]}["Да"]["for"][0]["people"] == 1
 
 
+def test_against_marks_who_moved_and_who_stays_inside(chat):
+    chat.box["place"] = lambda p: {"messages": [{"id": m["id"], "places": [
+        {"new": "position", "text": m["text"].split(",")[0]}] if not m["text"].startswith("против") else
+        [{"new": "argument", "position": yes, "side": "against", "text": m["text"]}]} for m in p["new"]]}
+    against = lambda s: {a["text"]: a for q in s["map"]["positions"] if q["text"] == "Да" for a in q["against"]}  # noqa: E731
+    say(chat, 0, "Да"); s = settled(chat)
+    yes = s["map"]["positions"][0]["id"]
+    say(chat, 0, "против, но сам за"); settled(chat)
+    say(chat, 1, "Нет"); settled(chat, 1)
+    say(chat, 1, "против, ведь я в «Нет»"); s = settled(chat, 1)
+    a = against(s)
+    assert a["против, но сам за"]["inside"] == 1 and "inside" not in a["против, ведь я в «Нет»"]
+    say(chat, 1, "Да, передумал"); s = settled(chat, 1)
+    assert shift(chat, 1, ask_of(s)["id"], True).status_code == 200
+    a = against(settled(chat, 1))["против, ведь я в «Нет»"]
+    assert a["people"] == 0 and a["gave"] == [{"to": yes, "won": False, "n": 1}] and "inside" not in a
+    assert "inside" not in str(get(chat, 2)["map"])          # кто ещё не ответил, чужих позиций не видит
+
+
 def test_old_page_private_reason_is_not_stored(chat):
     chat.box["place"] = by_text
     say(chat, 0, "да"); settled(chat); say(chat, 0, "нет")
