@@ -103,7 +103,7 @@ async def setup_bot(bot):
                 {"command": "speed", "description": "Сравнить быструю и вдумчивую раскладку: /speed N"},
                 {"command": "hide", "description": "Скрыть сообщение: /hide N номер"},
                 {"command": "checkup", "description": "Проверить, что бот останавливает: адреса, телефоны"},
-                {"command": "trial", "description": "Прогоны на выдуманных людях: /trial 1 — логика, /trial 2 — кнопки"},
+                {"command": "trial", "description": "Прогоны на выдуманных людях: /trial 1 — логика, /trial 2 — кнопки, /trial 3 — рост и цена"},
                 {"command": "dhelp", "description": "Все команды обсуждений"},
                 {"command": "start", "description": "Начать обсуждение"},
                 {"command": "remind", "description": "Присылать сводку раз в день"},

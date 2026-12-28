@@ -20,7 +20,7 @@ from html import escape as h
 QUESTION = "Хотели бы вы сами принимать решения, которые сейчас за вас принимают политики?"
 BUDGET = 1.5            # долларов на прогон: ключ общий с живым ботом
 STEP_WAIT = 120         # секунд на одну реплику
-LIMIT = 40 * 60
+LIMIT = 100 * 60
 EARLY = (12, 6)         # за первые 12 реплик 6 ошибок — дальше тратить деньги незачем
 ANTI = ("false", "offpoint", "doubt")
 POINT = ("doubt", "false")              # спорит по существу: «не относится к делу» он не говорил
@@ -175,6 +175,9 @@ def show(e: dict) -> str:
 class Stage:
     """Сцена прогона: своё обсуждение, люди с пропусками и настоящие запросы к серверу."""
 
+    def __init__(self, people: int = 0):
+        self.people = people or len(NAMES)
+
     async def __aenter__(self):
         import httpx
 
@@ -190,7 +193,7 @@ class Stage:
         await ddb.set_dialog(self.did, status="open")
         self.t0, self.passes, self.pids = time.monotonic(), [], []
         self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://trial", timeout=STEP_WAIT)
-        for i in range(len(NAMES)):
+        for i in range(self.people):
             token = os.urandom(32)
             self.passes.append(token.hex() + "." + format(blind.sign_blinded(pem, blind.fdh(token, n)), "x"))
             self.pids.append(blind.pass_id(token))
@@ -211,11 +214,11 @@ class Stage:
     async def last_ai(self) -> int:
         return (await self.ddb._one("SELECT COALESCE(MAX(id),0) AS n FROM d_ai", ()))["n"]
 
-    async def settle(self, seen: int) -> None:
+    async def settle(self, seen: int, wait: float = STEP_WAIT) -> None:
         """Дождаться, пока ИИ разложит всё, что пришло. seen — последний вызов ИИ до этого."""
         t0 = time.monotonic()
         while await self.ddb._one("SELECT 1 FROM d_chat WHERE state='pending' LIMIT 1", ()) or any(not t.done() for t in self.chat._tasks.values()):
-            if time.monotonic() - t0 > STEP_WAIT:
+            if time.monotonic() - t0 > wait:
                 raise TimeoutError("ИИ не разложил сообщение за две минуты")
             if (await self.ddb._one("SELECT COUNT(*) AS n FROM d_ai WHERE id>? AND err<>'' AND what='place'", (seen,)))["n"] >= 3:
                 raise TimeoutError("ИИ три раза подряд не ответил")
@@ -327,6 +330,9 @@ CARDS = {"fix": "исправить вашу мысль?", "reply": "ответ 
 # --- отчёт -------------------------------------------------------------------------------------------
 
 def page(r: dict) -> str:
+    if r.get("growth"):
+        from . import trial_growth
+        return trial_growth.page(r)
     from .report import CSS, _table
     rows, done = r["rows"], [x for x in r["rows"] if x["verdict"] != "skip"]
     ok = sum(x["verdict"] == "ok" for x in done)
@@ -370,10 +376,10 @@ def run(which: int = 1) -> tuple[dict | None, str]:
         env = {**os.environ, "DB_PATH": os.path.join(tmp, "trial.db"), "BOT_TOKEN": "0:trial", "PUBLIC_URL": "", "ADMIN_IDS": "", "AI_WORKER": "0",
                "ANTHROPIC_API_KEY": config.ANTHROPIC_API_KEY, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
         try:
-            p = subprocess.run([sys.executable, "-m", "app.trial" if which == 1 else "app.trial_buttons", out], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), env=env,
+            p = subprocess.run([sys.executable, "-m", {1: "app.trial", 2: "app.trial_buttons", 3: "app.trial_growth"}[which], out], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=LIMIT)
         except subprocess.TimeoutExpired:
-            return None, "не уложился в сорок минут"
+            return None, "не уложился в час сорок"
         if not os.path.exists(out):
             tail = p.stderr.decode("utf-8", "replace").strip().splitlines()
             return None, (tail[-1] if tail else f"процесс завершился с кодом {p.returncode}")[:300]

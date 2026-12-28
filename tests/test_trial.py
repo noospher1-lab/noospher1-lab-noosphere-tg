@@ -158,3 +158,32 @@ def test_real_process_never_sees_the_bot_token(monkeypatch):
     r, why = trial.run()
     assert seen["BOT_TOKEN"] == "0:trial" and seen["DB_PATH"].endswith("trial.db")
     assert r and r["stop"], why
+
+
+def test_growth_run_measures_price_and_survives_big_map(play, monkeypatch):
+    import numpy as np
+
+    from app import embed, facil, trial, trial_growth
+    n = [0]
+
+    async def write(system, messages, *a, **k):
+        d = json.loads(messages[0]["content"])
+        n[0] += 1
+        return {"messages": [{"who": w["who"], "reply": d["chat"][-1]["id"] if d["chat"] and i % 2 else None, "text": f"Реплика {n[0]}-{i}, потому что мне так кажется правильным"} for i, w in enumerate(d["who"])]}
+
+    async def vec(texts):
+        out = [np.random.default_rng(abs(hash(t)) % 2**32).normal(size=16).astype("float32") for t in texts]
+        return [v / np.linalg.norm(v) for v in out]
+    monkeypatch.setattr(facil, "_ask", write)
+    monkeypatch.setattr(embed, "embed_texts", vec)
+    monkeypatch.setattr(embed, "status", lambda: "ready")
+    monkeypatch.setattr(trial, "play", lambda: trial_growth.play(single=60, batches=1, sizes=(1000,)))
+    shown = []
+
+    async def place(p):
+        shown.append(len(p["map"]))
+        return {"messages": [{"id": m["id"], "places": [{"new": "position", "ref": "p", "text": "Да"}, {"new": "argument", "position": "p", "side": "for", "text": m["text"]}, {"new": "question", "text": m["text"] + "?"}]} for m in p["new"]]}
+    r = play(place)
+    assert not r["stop"] and len(r["points"]) == 60 and r["messages"] >= 75 and r["probes"][0]["map"] > 1000
+    assert max(shown) < 160                 # карта в тысячу мыслей, а ИИ видит только близкое
+    assert "Сколько стоила бы большая карта" in trial.page(json.loads(json.dumps(r)))

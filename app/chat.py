@@ -23,6 +23,7 @@ import logging
 import re
 import time
 
+import numpy as np
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 
 from . import alarm, cards, change, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, mine, stance
@@ -202,12 +203,18 @@ async def build_map(did: int) -> dict:
     swaps = await change.rows(did)
     redir = change.follow(swaps, {i for i, x in who.items() if x}, set(by_id))
     own = {s["new_el"] for s in swaps}
+    kids: dict[int, list] = {}           # что стоит под мыслью: перебирать всю карту для каждой нельзя, их могут быть тысячи
+    for e in els:
+        kids.setdefault(e["parent_id"], []).append(e)
+    olds: dict[int, list] = {}
+    for a, b in redir.items():
+        olds.setdefault(b, []).append(a)
 
     def prior(e):
         """Ответы на прежние слова автора: лежат здесь, пока ответившие не решат, подходят ли они."""
         got = []
-        for old in (a for a, b in redir.items() if b == e["id"]):
-            xs = [out(a) for a in els if a["type"] == "argument" and a["parent_id"] == old and (msgs.get(a["id"]) or who.get(a["id"]) or under(a))]
+        for old in olds.get(e["id"], ()):
+            xs = [out(a) for a in kids.get(old, ()) if a["type"] == "argument" and (msgs.get(a["id"]) or who.get(a["id"]) or under(a))]
             if xs:
                 got.append({"text": by_id[old]["text"], "objections": xs})
         return got
@@ -224,10 +231,10 @@ async def build_map(did: int) -> dict:
         return {s: sorted((out(a) for a in args if a["side"] == s), key=lambda a: -a["people"]) for s in names}
 
     def under(p):
-        return [a for a in els if a["type"] == "argument" and a["parent_id"] == p["id"] and a["id"] not in redir and seen(a)]
+        return [a for a in kids.get(p["id"], ()) if a["type"] == "argument" and a["id"] not in redir and seen(a)]
 
     def seen(a):
-        return msgs.get(a["id"]) or who.get(a["id"]) or under(a) or any(b == a["id"] and any(k["parent_id"] == o for k in els) for o, b in redir.items())
+        return msgs.get(a["id"]) or who.get(a["id"]) or under(a) or any(kids.get(o) for o in olds.get(a["id"], ()))
 
     positions = []
     for p in (e for e in els if e["type"] == "position"):
@@ -875,22 +882,40 @@ async def compare(did: int, efforts=("medium", "low"), last: int = 8) -> list[di
 BIG_MAP, NEAR = 60, 30
 
 
+_vec: dict[str, object] = {}        # текст мысли -> вектор: считать заново для каждого сообщения дорого
+MAX_VEC = 200_000
+
+
 async def _near(els: dict, new: list[dict], must: set[int]) -> set[int]:
-    """Какие мысли показать ИИ, когда карта разрослась. Позиции, предложения и вопросы видны все, из доводов — близкие
-    по смыслу к новым сообщениям. Модели смысла нет — показываем всё: лучше дороже, чем плодить дубли."""
-    args = [e for e in els.values() if e["type"] == "argument"]
-    if len(args) <= BIG_MAP:
+    """Какие мысли показать ИИ, когда карта разрослась. Позиции видны все, из доводов, вопросов и предложений — близкие
+    по смыслу к новым сообщениям: иначе цена сообщения росла бы вместе с картой. Модели смысла нет — показываем всё:
+    лучше дороже, чем плодить дубли."""
+    rest = [e for e in els.values() if e["type"] != "position"]
+    if len(rest) <= BIG_MAP:
         return set(els)
     if embed.status() != "ready":
         embed.warm()
         return set(els)
     pieces = [x.strip() for m in new for x in re.split(r"(?<=[.!?…])\s+|\n+", m["text"]) if x.strip()][:60]
-    vs = await embed.embed_texts(pieces + [e["text"] for e in args])
+    if not pieces:
+        pieces = [m["text"] for m in new]
+    fresh = list(dict.fromkeys(e["text"] for e in rest if e["text"] not in _vec))
+    vs = await embed.embed_texts(pieces + fresh)
     if not vs:
         return set(els)
-    qs, avs = vs[:len(pieces)], vs[len(pieces):]
-    best = sorted(zip(args, avs), key=lambda x: -max((embed.cos(q, x[1]) for q in qs), default=0))[:NEAR + 5 * len(new)]
-    keep = {e["id"] for e in els.values() if e["type"] != "argument"} | {e["id"] for e, _ in best} | (must & set(els))
+    qs = vs[:len(pieces)]
+    if len(_vec) + len(fresh) > MAX_VEC:
+        _vec.clear()
+        fresh = list(dict.fromkeys(e["text"] for e in rest))
+        vs = qs + (await embed.embed_texts(fresh) or [])
+    _vec.update(zip(fresh, vs[len(qs):]))
+    if any(e["text"] not in _vec for e in rest):
+        return set(els)
+    score = (np.stack([_vec[e["text"]] for e in rest]) @ np.stack(qs).T).max(axis=1)
+    keep = {e["id"] for e in els.values() if e["type"] == "position"} | (must & set(els))
+    order = [rest[i] for i in np.argsort(-score, kind="stable")]
+    for kinds, n in ((("argument",), NEAR), (("question", "proposal"), NEAR // 2)):
+        keep |= {e["id"] for e in [e for e in order if e["type"] in kinds][:n + 5 * len(new)]}
     for i in list(keep):
         while els[i]["parent_id"] in els and els[i]["parent_id"] not in keep:
             i = els[i]["parent_id"]
