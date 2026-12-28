@@ -519,7 +519,7 @@ async def _slot(did: int, e: dict, to) -> tuple:
     if to == "same":
         return e["type"], e["parent_id"], e["side"]
     if to == "question":        # возражал чужой мысли, а на деле спрашивал: вопрос остаётся к ней же
-        return to, e["parent_id"] if e["side"] in cards.OBJECTIONS + ("against", "if") else None, None
+        return to, e["parent_id"] if e["side"] in cards.OBJECTIONS + ("against", "if", "about") else None, None
     if to == "proposal":
         return to, None, None
     q = to.get("position") if isinstance(to, dict) else None
@@ -886,9 +886,15 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
                      **({"quote": m["quote"]} if m["quote"] else {}),
                      **({"about": m["about_el"]} if m["about_el"] in els else {})}
         st = await stance.of(did, m["pid"])
-        items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, "text": m["text"],
+        prev = None if reply else await ddb._one("SELECT id, pid, text, state FROM d_chat WHERE dialog_id=? AND id<? ORDER BY id DESC LIMIT 1", (did, m["id"]))
+        if prev and prev["pid"] != m["pid"] and prev["state"] != "hidden":      # «согласен с вами» без «ответить»: с кем — видно только по соседству
+            on = await ddb._all("SELECT el_id FROM d_chat_links WHERE msg_id=?", (prev["id"],))
+            after = {"after": {"id": prev["id"], "who": who(prev["pid"]), "text": prev["text"][:300], "elements": [x["el_id"] for x in on if x["el_id"] in els]}}
+        else:
+            after = {}
+        items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, **after, "text": m["text"],
                       "position_now": st["el_id"] if st else None, "brought": await cards.seen(did, m["pid"]), **({"position_unchanged": True} if m["keep"] else {})})
-    must = {i for m in items for i in (m["reply_to"] or {}).get("elements", []) + [(m["reply_to"] or {}).get("about")] if i}
+    must = {i for m in items for i in (m["reply_to"] or {}).get("elements", []) + m.get("after", {}).get("elements", []) + [(m["reply_to"] or {}).get("about")] if i}
     must |= {r["el_id"] for m in new for r in await ddb._all("SELECT DISTINCT l.el_id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id "
                                                              "WHERE c.dialog_id=? AND c.pid=?", (did, m["pid"]))}
     redir = {} if again else await change.redirect(did)
@@ -919,6 +925,13 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
 async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool = False):
     refs: dict[str, int] = {}
     redir = await change.redirect(did)
+
+    def above(x, i):
+        """Стоит ли мысль x где-то над мыслью i. Слить их нельзя: ветка замкнулась бы сама на себя."""
+        i = els[i]["parent_id"]
+        while i in els and i != x:
+            i = els[i]["parent_id"]
+        return i == x
 
     def el(x, type_=None):
         x = refs.get(x) if isinstance(x, str) else x if isinstance(x, int) else None
@@ -975,7 +988,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
                     eid = await add("argument", x.get("text"), p["id"], x["side"])
             elif kind == "question":
                 to = el(x.get("to"))        # вопрос к чьей-то мысли стоит под ней, но виден и среди всех вопросов
-                eid = await add("question", x.get("text"), to["id"] if to and to["type"] != "question" else None)
+                eid = await add("question", x.get("text"), to["id"] if to else None)
             elif kind == "proposal":
                 eid = await add("proposal", x.get("text"))
             if eid:
@@ -1010,7 +1023,7 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
         picks[mid] = found
     for x in data.get("merge") if isinstance(data.get("merge"), list) else []:
         a, b = (el(x.get("from")), el(x.get("into"))) if isinstance(x, dict) else (None, None)
-        if not a or not b or a["id"] == b["id"] or a["type"] != b["type"] or \
+        if not a or not b or a["id"] == b["id"] or a["type"] != b["type"] or above(a["id"], b["id"]) or \
                 "none" in (a["side"], b["side"]) or MASK in (a["text"], b["text"]) or \
                 (a["type"] == "argument" and (a["parent_id"], a["side"]) != (b["parent_id"], b["side"])):
             continue

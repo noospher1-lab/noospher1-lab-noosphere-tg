@@ -73,3 +73,42 @@ def test_question_to_a_position_does_not_call_everyone_who_holds_it(chat):
     say(chat, 2, "вопрос", parent_id=a); s = settled(chat)
     assert s["map"]["questions"][0]["on"] == s["map"]["positions"][0]["id"]
     assert [c["kind"] for c in cards(chat, 0)].count("reply") == 1 and all(c["kind"] != "reply" for c in cards(chat, 1))
+
+
+def test_question_back_at_a_question(chat):
+    def brain(p):
+        ids = {e["text"]: e["id"] for e in p["map"]}
+        return {"messages": [{"id": m["id"], "places": [{"new": "question", "text": "Кто ответит?"}] if m["text"] == "раз" else
+                              [{"new": "question", "to": ids["Кто ответит?"], "text": "А кто отвечает сейчас?"}]} for m in p["new"]]}
+    chat.box["place"] = brain
+    a = say(chat, 0, "раз").json()["id"]; settled(chat)
+    say(chat, 1, "два", parent_id=a); s = settled(chat)
+    first, second = s["map"]["questions"]
+    assert second["on"] == first["id"] and first["about"] == [] and [c["kind"] for c in cards(chat, 0)] == ["reply"]
+
+
+def test_merge_never_ties_a_branch_into_a_loop(chat):
+    def brain(p):
+        ids = {e["text"]: e["id"] for e in p["map"]}
+        t = p["new"][0]["text"]
+        pl = {"раз": [{"new": "question", "text": "Кто ответит?"}], "два": [{"new": "argument", "question": ids.get("Кто ответит?"), "text": "Никто"}],
+              "три": [{"new": "question", "to": ids.get("Никто"), "text": "Кто будет отвечать?"}]}.get(t, [])
+        return {"messages": [{"id": p["new"][0]["id"], "places": pl}],
+                "merge": [{"from": ids["Кто ответит?"], "into": ids["Кто будет отвечать?"]}] if t == "четыре" else []}
+    chat.box["place"] = brain
+    for t in ("раз", "два", "три", "четыре"):
+        say(chat, 0, t); s = settled(chat)
+    assert [q["text"] for q in s["map"]["questions"]] == ["Кто ответит?", "Кто будет отвечать?"]
+
+
+def test_agreeing_without_reply_points_at_the_message_right_before(chat):
+    def brain(p):
+        return {"messages": [{"id": m["id"], "places": [{"new": "position", "text": "Да"}] if m["text"] == "да" else
+                              [{"element": i} for i in m.get("after", {}).get("elements", [])]} for m in p["new"]]}
+    chat.box["place"] = brain
+    say(chat, 0, "да"); settled(chat)
+    say(chat, 0, "ещё"); settled(chat)
+    assert "after" not in chat.box["calls"][-1]["new"][0]         # своё же сообщение соседом не считается
+    a = say(chat, 1, "да").json()["id"]; settled(chat)
+    say(chat, 2, "согласен с вашей позицией"); s = settled(chat)
+    assert chat.box["calls"][-1]["new"][0]["after"]["id"] == a and s["map"]["positions"][0]["people"] == 3

@@ -298,7 +298,7 @@ async def replied(did: int, m: dict) -> None:
     got = [e for e in await ddb._all("SELECT e.*, u.type AS up FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id LEFT JOIN d_chat_els u ON u.id=e.parent_id WHERE l.msg_id=? ORDER BY l.rowid", (m["id"],))]
     to: dict[str, int | None] = {}
     for e in got:
-        if e["side"] in OBJECTIONS or e["side"] == "about" or e["type"] == "question" and e["up"] in ("proposal", "argument") or e["up"] == "proposal" and e["side"] in ("against", "if"):
+        if e["side"] in OBJECTIONS or e["side"] == "about" or e["type"] == "question" and e["up"] in ("proposal", "argument", "question") or e["up"] == "proposal" and e["side"] in ("against", "if"):
             for l in await ddb._all("SELECT DISTINCT c.pid FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id WHERE l.el_id=?", (e["parent_id"],)):
                 to.setdefault(l["pid"], e["id"])
     if m["parent_id"]:

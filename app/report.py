@@ -32,7 +32,8 @@ def _table(head: list[str], rows: list[list], nums=()) -> str:
 
 
 def _el(e: dict) -> str:
-    return f"{SIDES.get(e.get('side')) or TYPES.get(e['type'], 'довод')}: «{e['text']}»"
+    on = f" — к «{e['up']}»" if e.get("up") and (e["type"] == "question" or e.get("side") in ("about", "false", "offpoint", "doubt")) else ""
+    return f"{SIDES.get(e.get('side')) or TYPES.get(e['type'], 'довод')}: «{e['text']}»{on}"
 
 
 async def build(d: dict) -> str:
@@ -46,7 +47,7 @@ async def build(d: dict) -> str:
     msgs = await q("SELECT * FROM d_chat WHERE dialog_id=? ORDER BY id")
     by_id = {m["id"]: m for m in msgs}
     links: dict[int, list] = {}
-    for l in await q("SELECT l.msg_id, e.type, e.side, e.text FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id WHERE e.dialog_id=? ORDER BY l.rowid"):
+    for l in await q("SELECT l.msg_id, e.type, e.side, e.text, u.text AS up FROM d_chat_links l JOIN d_chat_els e ON e.id=l.el_id LEFT JOIN d_chat_els u ON u.id=e.parent_id WHERE e.dialog_id=? ORDER BY l.rowid"):
         links.setdefault(l["msg_id"], []).append(l)
     turns = await q("SELECT pid, role, text FROM d_turns WHERE dialog_id=? ORDER BY id")
     shifts = await q("SELECT s.*, f.text AS ft, t.text AS tt FROM d_chat_shift s JOIN d_chat_els f ON f.id=s.from_el "
@@ -77,13 +78,16 @@ async def build(d: dict) -> str:
         f'<p class="hint">Экран правил открывали {count("welcome")} раз, «Не согласен» нажали {count("no")}. '
         "Это открытия: до входа людей не различить.</p>")
 
-    wrong = [e for e in events if e["kind"] == "wrong"]
+    wrong, clicks = [], [e for e in events if e["kind"] == "wrong"]
+    for e in clicks:        # одну и ту же ошибку нажимают по нескольку раз
+        if not any((x["pid"], x["data"]) == (e["pid"], e["data"]) for x in wrong):
+            wrong.append(e)
     refused = [s for s in shifts if s["status"] == "no"]
     ignored = [m for m in msgs if m["state"] == "ignored"]
     item = lambda who, text, *notes: (f'<div class="item"><b>{h(who)}</b><span class="txt">{h(text)}</span>' +
                                       "".join(f'<p class="map">{h(n)}</p>' for n in notes) + "</div>")
     section("wrong", "Где ошибся ИИ",
-            f"<p>«Поняли не так» нажали {len(wrong)} раз на {len(msgs)} сообщений.</p>",
+            f"<p>«Поняли не так» нажали {len(clicks)} раз, разных сообщений: {len({e["data"].get("msg") for e in clicks})} из {len(msgs)}.</p>",
             *[item(name(e["pid"]), by_id.get(e["data"].get("msg"), {"text": ""})["text"], *["ИИ понял так: " + _el(x) for x in e["data"].get("els", [])]) for e in wrong],
             f"<p>Решил, что человек передумал, а тот ответил «Нет»: {len(refused)}.</p>",
             *[item(name(s["pid"]), by_id.get(s["msg_id"], {"text": ""})["text"], f"ИИ понял как переход из «{s['ft']}» в «{s['tt']}»") for s in refused],
@@ -202,6 +206,6 @@ async def build(d: dict) -> str:
 
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f"<title>Отчёт: {h(d['title'])}</title><style>{CSS}</style></head><body><h1>{h(d['title'])}</h1><p>{h(d['question'])}</p>"
-            f'<p class="hint">Отчёт на {time.strftime("%d.%m.%Y %H:%M")}. Людей в чате: {len(wrote)}, сообщений: {len(msgs)}. '
+            f'<p class="hint">Отчёт на {time.strftime("%d.%m.%Y %H:%M")} по часам компьютера с ботом (UTC{time.strftime("%z")[:3]}). Людей в чате: {len(wrote)}, сообщений: {len(msgs)}. '
             "Только для команды: здесь скрытые сообщения и разговоры с ИИ.</p><nav>" +
             "".join(f'<a href="#{k}">{h(t)}</a>' for k, t, _ in out) + "</nav>" + "".join(x for *_, x in out) + "</body></html>")

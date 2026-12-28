@@ -916,7 +916,7 @@ const Talk = (() => {
 
   /** Вопрос к чьей-то мысли: к какой именно. */
   const target = q => q.on && T.els.get(q.on);
-  const asked = q => target(q) ? el("span", { class: "meta" }, `${{ prop: "К предложению", pos: "К позиции" }[target(q).type] || "К доводу"}: «${cut(target(q).type === "pos" ? short(q.on) : target(q).text, 60)}»`) : null;
+  const asked = q => target(q) ? el("span", { class: "meta" }, `${{ prop: "К предложению", pos: "К позиции", q: "К вопросу" }[target(q).type] || "К доводу"}: «${cut(target(q).type === "pos" ? short(q.on) : target(q).text, 60)}»`) : null;
   const qrow = q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text),
     el("span", { class: "meta" + (q.about.length ? "" : " warn") }, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"));
 
