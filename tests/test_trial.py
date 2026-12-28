@@ -22,6 +22,8 @@ def oracle(broken=()):
                 ref = ids.get(to, to)
                 if name in ids:
                     places.append({"element": ids[name]})
+                elif "same" in w:
+                    continue            # опорная мысль на карту не попала
                 elif w["type"] == "position":
                     places.append({"new": "undecided"} if name == "не знаю" else {"new": "position", "ref": name, "text": name})
                 elif w["type"] == "question" and s["key"] not in broken:
@@ -80,12 +82,60 @@ def test_hopeless_run_stops_early(play):
     assert len(r["rows"]) <= 12 and "ошибок в начале" in r["stop"]
 
 
+def buttons_brain(p):
+    """Раскладка для прогона кнопок: как разложил бы внимательный человек."""
+    ids = {e["text"]: e["id"] for e in p["map"]}
+    yes, no = "Да, хочу решать сам", "Нет, не хочу решать сам"
+
+    def pos(t):
+        return {"element": ids[t]} if t in ids else {"new": "position", "ref": t, "text": t}
+
+    def why(t, text):
+        return {"new": "argument", "position": ids.get(t, t), "side": "for", "text": text}
+    out = []
+    for m in p["new"]:
+        t, r = m["text"], m["reply_to"] or {}
+        hit = r.get("about") or next(iter([i for i in r.get("elements", []) if next(e for e in p["map"] if e["id"] == i)["type"] == "argument"]), None)
+        if m.get("position_unchanged"):
+            pl = [{"new": "argument", "position": m["position_now"], "side": "against", "text": "Пусть лучше решают депутаты"}]
+        elif t.startswith("Честно"):
+            pl = [{"new": "undecided"}, {"new": "question", "text": "Кто будет отвечать за ошибки?"}]
+        elif t.startswith("Потому что"):
+            pl = [why(yes, "Мне с этими решениями жить")]
+        elif t.startswith(("Не все забывают", "Один принимает", "Это и сейчас")):
+            pl = [{"new": "argument", "argument": hit, "side": "doubt", "text": t}]
+        elif t.startswith(("Хотя нет", "Нет, не")):
+            pl = [pos(no)] + ([why(no, t.split(". ", 1)[1])] if ". " in t else [])
+        elif t.startswith(("Да, ", "Нет, всё-таки")):
+            pl = [pos(yes)] + ([why(yes, t.split(". ", 1)[1])] if ". " in t else [])
+        else:
+            pl = []
+        out.append({"id": m["id"], "places": pl})
+    return {"messages": out}
+
+
+def test_buttons_run_goes_through_every_step(play, monkeypatch):
+    from app import facil, trial, trial_buttons
+    monkeypatch.setattr(trial, "play", trial_buttons.play)
+
+    async def check(text, *a, **k):
+        kind = "privacy" if "Садовой" in text else "insult" if "баран" in text else ""
+        return {"kind": kind, "why": "", "fix": "", "spots": {}} if kind else None
+    monkeypatch.setattr(facil, "check_message", check)
+
+    async def place(p):
+        return buttons_brain(p)
+    r = play(place)
+    assert "\n".join(f"{x['who']} {x['text']}: {x['verdict']} {x['notes']} {x['fine']}" for x in r["rows"] if x["verdict"] != "ok") == ""
+    assert len(r["rows"]) == trial_buttons.STEPS and "Прогон 2" in trial.page(r)
+
+
 def test_command_runs_it_and_sends_the_page(client, monkeypatch):
     from app import facil, trial
     monkeypatch.setattr(facil, "enabled", lambda: False)
     assert "не подключён" in private(client, "/trial")[0]["text"]
     monkeypatch.setattr(facil, "enabled", lambda: True)
-    monkeypatch.setattr(trial, "run", lambda: (None, "нет связи"))
+    monkeypatch.setattr(trial, "run", lambda which: (None, "нет связи"))
     out = private(client, "/trial")
     assert "Запустил" in out[0]["text"]
     import time

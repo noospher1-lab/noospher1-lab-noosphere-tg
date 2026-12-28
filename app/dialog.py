@@ -683,7 +683,8 @@ ADMIN_HELP = """Команды организатора:
 /interop N — выгрузка для других платформ в формате Metagov: чат и карта под никами, без личного
 /export N — все разговоры и ответы файлом (только на время теста)
 /checkup — проверить на 21 примере, что бот пропускает и что останавливает: адреса, телефоны, аккаунты. Стоит пару центов
-/trial — прогон логики диалога: шесть выдуманных людей переписываются с настоящим ИИ, в ответ отчёт с ошибками и ценой. Живой чат не трогает. До $1.5, минут десять
+/trial 1 — прогон логики диалога: выдуманные люди переписываются, настоящий ИИ раскладывает, в ответ отчёт с ошибками и ценой
+/trial 2 — прогон кнопок: они же жмут всё подряд. Живой чат оба не трогают, каждый до $1.5 и минут на пять
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
 Ссылка для участников: t.me/{bot}?start=dN
@@ -763,18 +764,18 @@ async def _checkup(send, chat_id):
 _trial_on = False
 
 
-async def _trial(send, bot, chat_id):
+async def _trial(send, bot, chat_id, which):
     """Прогон идёт отдельным процессом: у него своя база, живое обсуждение он не видит."""
     global _trial_on
     from . import trial
     try:
-        r, why = await asyncio.to_thread(trial.run)
+        r, why = await asyncio.to_thread(trial.run, which)
         if not r:
             await send(chat_id, "Прогон не вышел: " + _esc(why))
             return
         done = [x for x in r["rows"] if x["verdict"] != "skip"]
-        text = f"Прогон закончен. Верно {sum(x['verdict'] == 'ok' for x in done)} из {len(done)}, потрачено ${r['usd']:.2f}." + (f" Остановлен раньше: {r['stop']}." if r["stop"] else "")
-        await bot.send_document(chat_id, "trial-1.html", trial.page(r).encode(), caption=text, mime="text/html")
+        text = f"Прогон {which} закончен. Верно {sum(x['verdict'] == 'ok' for x in done)} из {len(done)}, потрачено ${r['usd']:.2f}." + (f" Остановлен раньше: {r['stop']}." if r["stop"] else "")
+        await bot.send_document(chat_id, f"trial-{which}.html", trial.page(r).encode(), caption=text, mime="text/html")
     except Exception as e:
         log.warning("прогон не вышел", exc_info=True)
         await send(chat_id, f"Прогон не вышел: {type(e).__name__}.")
@@ -843,12 +844,14 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
         global _trial_on
         if not facil.enabled():
             await send(chat_id, "ИИ не подключён, прогонять нечем.")
+        elif arg not in ("", "1", "2"):
+            raise _Usage("Прогоны: /trial 1 — логика диалога, /trial 2 — кнопки.")
         elif _trial_on:
             await send(chat_id, "Прогон уже идёт. Отчёт придёт сюда.")
         else:
             _trial_on = True
-            await send(chat_id, "Запустил. Это минут десять, отчёт придёт сюда. Живой чат работает как обычно, бота пока не перезапускайте.")
-            t = asyncio.create_task(_trial(send, bot, chat_id))
+            await send(chat_id, f"Запустил прогон {arg or 1}. Это минут пять, отчёт придёт сюда. Живой чат работает как обычно, бота пока не перезапускайте.")
+            t = asyncio.create_task(_trial(send, bot, chat_id, int(arg or 1)))
             _bg.add(t); t.add_done_callback(_bg.discard)
     elif cmd == "voicetest":
         await send(chat_id, "Проверка: распознаёт ли ваш телефон речь сам, без сервера. Модель весит от 80 до 760 МБ, откройте по Wi-Fi.",
