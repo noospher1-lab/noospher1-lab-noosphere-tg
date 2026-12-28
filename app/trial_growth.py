@@ -3,6 +3,7 @@
 1. Тридцать выдуманных людей пишут по одному сообщению. Реплики придумывает дешёвая модель, раскладывает настоящая.
 2. Последние — пачками: так бывает, когда пишут многие сразу, и один вызов ИИ делится на всех.
 3. Карту раздуваем готовыми мыслями до тысячи и до пяти тысяч и смотрим, сколько стоит сообщение на такой карте.
+   То же самое отдельно и дёшево: /trial 4.
 По этому считается, сколько стоила бы большая карта. Это оценка: живые люди повторяются не так, как выдуманные.
 """
 
@@ -65,7 +66,7 @@ async def write(st: Stage, rnd: random.Random, chat: list, answered: set, n: int
     return out
 
 
-async def play(budget: float = BUDGET, single: int = SINGLE, batches: int = BATCHES, sizes=SIZES) -> dict:
+async def play(budget: float = BUDGET, single: int = SINGLE, batches: int = BATCHES, sizes=SIZES, title: str = "Прогон 3: рост карты") -> dict:
     from . import config, embed, journal
     rnd, chat, answered, queue = random.Random(5), [], set(), []
     points, probes, packs, lost, stop = [], [], [], 0, ""
@@ -124,7 +125,7 @@ async def play(budget: float = BUDGET, single: int = SINGLE, batches: int = BATC
                 points.append({"n": len(chat), "map": size, "ideas": await ideas(), **await cost(seen)})
                 if len(points) % 10 == 0:
                     await full()
-                    if await total() > budget * .8:
+                    if await total() > budget * .7:
                         break                    # остаток — на большую карту, ради неё всё и затеяно
             for _ in range(batches):
                 if stop:
@@ -137,6 +138,8 @@ async def play(budget: float = BUDGET, single: int = SINGLE, batches: int = BATC
                 if sent:
                     packs.append({"sent": sent, "map": size, **await cost(seen)})
                 await full()
+                if await total() > budget * .85:
+                    break
             grown = await ideas()
             top = await ddb._one("SELECT id FROM d_chat_els WHERE type='position' AND active=1 AND side IS NOT 'none' ORDER BY id LIMIT 1", ())
             for size in sizes:
@@ -158,12 +161,28 @@ async def play(budget: float = BUDGET, single: int = SINGLE, batches: int = BATC
                 await full()
         except TimeoutError as e:
             stop, grown = f"{e}", await ideas()
-        r = await st.result("Прогон 3: рост карты", [], 0, stop)
+        r = await st.result(title, [], 0, stop)
         texts = await ddb._all("SELECT DISTINCT e.id, e.type, e.side, e.parent_id, e.text FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id WHERE e.active=1 AND e.type<>'position'", ())
         r.update(growth=True, points=points, packs=packs, probes=probes, lost=lost, smart=smart, ideas=grown, messages=len(chat), usd=await total(),
-                 twins=await twins([dict(x) for x in texts]), sample=[t for _, _, t in chat[:: max(1, len(chat) // 25)]][:25],
+                 tree=await tree(st), twins=await twins([dict(x) for x in texts]), sample=[t for _, _, t in chat[:: max(1, len(chat) // 25)]][:25],
                  kinds={x["type"]: x["n"] for x in await ddb._all("SELECT type, COUNT(DISTINCT e.id) AS n FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id WHERE e.active=1 GROUP BY type", ())})
         return r
+
+
+async def tree(st: Stage) -> list[list]:
+    """Карта, какой её сложил ИИ, без раздутых мыслей: [глубина, вид, текст, людей]."""
+    rows = [dict(x) for x in await st.ddb._all("SELECT e.id, e.type, e.side, e.parent_id, e.text, COUNT(DISTINCT m.pid) AS n FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id "
+                                               "JOIN d_chat m ON m.id=l.msg_id WHERE e.active=1 GROUP BY e.id ORDER BY n DESC, e.id", ())]
+    here, kids, out = {x["id"] for x in rows}, {}, []
+    for x in rows:
+        kids.setdefault(x["parent_id"] if x["parent_id"] in here else None, []).append(x)
+
+    def go(p, depth):
+        for x in kids.get(p, ()):
+            out.append([depth, trial.WORD.get(x["side"]) or trial.WORD[x["type"]], x["text"], x["n"]])
+            go(x["id"], depth + 1)
+    go(None, 0)
+    return out
 
 
 async def twins(els: list[dict]) -> list[list]:
@@ -207,7 +226,7 @@ def page(r: dict) -> str:
     k = curve(ps)
     guess = []
     for n in (1_000, 10_000, 100_000, 1_000_000):
-        guess.append([num(n), num(min(n, k[0] * n ** k[1])) if k else "—", f"${num(n * high)}" if high else "—", f"${num(n * pack)}" if pack else "—"])
+        guess.append([num(n), num(k[0] * n ** k[1]) if k else "—", f"${num(n * high)}" if high else "—", f"${num(n * pack)}" if pack else "—"])
     draw = ""
     if len(blocks) > 1:
         top = max(avg(b, "usd") for b in blocks) * 1.15 or 1
@@ -228,9 +247,13 @@ def page(r: dict) -> str:
             '<p class="hint">Это прикидка по этому прогону, а не измерение. Цена взята на самой большой проверенной карте. Число мыслей продолжено по кривой, а выдуманные люди повторяются не так, как живые.'
             + (f" Показатель роста {k[1]:.2f}: 1 — каждое сообщение приносит новое, 0 — всё уже сказано." if k else "") + "</p>"
             f"<h2>Похоже на повторы, которые ИИ не слил: {len(r['twins'])}</h2>" + ("".join(f'<div class="item"><p>{h(a)}</p><p>{h(b)}</p><p class="map">Сходство {c}</p></div>' for c, a, b in r["twins"]) or "<p>Не найдено.</p>") +
+            (f"<h2>Карта, как её сложил ИИ</h2><details><summary>Мыслей: {len(r['tree'])}. Число — сколько людей за мыслью</summary>" +
+             "".join(f'<p style="margin-left:{min(d, 8) * 14}px"><span class="hint">{h(w)}, {n}:</span> {h(x)}</p>' for d, w, x, n in r["tree"]) + "</details>" if r.get("tree") else "") +
             "<h2>Примеры реплик</h2>" + "".join(f'<div class="item"><p class="txt">{h(x)}</p></div>' for x in r["sample"]) +
             f'<p class="hint">Модели: {h(", ".join(r["models"]))}. Токены: вход {num(t["tin"])}, из кэша {num(t["cread"])}, запись в кэш {num(t["cwrite"])}, ответ {num(t["tout"])}, из них размышление {num(t["think"])}.</p></body></html>')
 
 
 if __name__ == "__main__":
-    trial.write(asyncio.run(play()))
+    import sys
+    big = dict(budget=1.5, single=12, batches=0, title="Прогон 4: большая карта") if "big" in sys.argv else {}
+    trial.write(asyncio.run(play(**big)))

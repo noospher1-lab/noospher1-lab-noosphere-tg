@@ -44,7 +44,7 @@ def oracle(broken=()):
 @pytest.fixture()
 def play(tmp_path, monkeypatch):
     from app import chat, config, dialog, facil, trial
-    for x in (dialog._keys, dialog._known, chat._inside, chat._ver, chat._tasks, chat._locks, chat._stuck, chat.feed._cache if hasattr(chat.feed, "_cache") else {}):
+    for x in (dialog._keys, dialog._known, chat._vec, chat._inside, chat._ver, chat._tasks, chat._locks, chat._stuck, chat.feed._cache if hasattr(chat.feed, "_cache") else {}):
         x.clear()           # память прошлых обсуждений: в жизни у прогона свой процесс
 
     async def check(text, *a, **k):
@@ -137,7 +137,7 @@ def test_command_runs_it_and_sends_the_page(client, monkeypatch):
     monkeypatch.setattr(facil, "enabled", lambda: False)
     assert "не подключён" in private(client, "/trial")[0]["text"]
     monkeypatch.setattr(facil, "enabled", lambda: True)
-    monkeypatch.setattr(trial, "run", lambda which: (None, "нет связи"))
+    monkeypatch.setattr(trial, "run", lambda which, model="": (None, "нет связи"))
     out = private(client, "/trial")
     assert "Запустил" in out[0]["text"]
     import time
@@ -158,6 +158,28 @@ def test_real_process_never_sees_the_bot_token(monkeypatch):
     r, why = trial.run()
     assert seen["BOT_TOKEN"] == "0:trial" and seen["DB_PATH"].endswith("trial.db")
     assert r and r["stop"], why
+
+
+def test_big_map_alone_is_cheap(play, monkeypatch):
+    import numpy as np
+
+    from app import embed, facil, trial, trial_growth
+
+    async def write(system, messages, *a, **k):
+        return {"messages": [{"who": w["who"], "reply": None, "text": f"Реплика {w['who']}, потому что мне так кажется правильным"} for w in json.loads(messages[0]["content"])["who"]]}
+
+    async def vec(texts):
+        return [np.eye(4, dtype="float32")[len(t) % 4] for t in texts]
+    monkeypatch.setattr(facil, "_ask", write)
+    monkeypatch.setattr(embed, "embed_texts", vec)
+    monkeypatch.setattr(embed, "status", lambda: "ready")
+    monkeypatch.setattr(trial, "play", lambda: trial_growth.play(budget=1.5, single=12, batches=0, title="Прогон 4: большая карта"))
+
+    async def place(p):
+        return {"messages": [{"id": m["id"], "places": [{"new": "position", "ref": "p", "text": "Да"}, {"new": "argument", "position": "p", "side": "for", "text": m["text"]}]} for m in p["new"]]}
+    r = play(place)
+    assert not r["stop"] and [p["map"] > n * .9 for p, n in zip(r["probes"], (1000, 5000))] == [True, True] and r["messages"] <= 22
+    assert "Прогон 4" in trial.page(json.loads(json.dumps(r)))
 
 
 def test_growth_run_measures_price_and_survives_big_map(play, monkeypatch):
@@ -187,6 +209,7 @@ def test_growth_run_measures_price_and_survives_big_map(play, monkeypatch):
     assert not r["stop"] and len(r["points"]) == 60 and r["messages"] >= 75 and r["probes"][0]["map"] > 1000
     assert max(shown) < 160                 # карта в тысячу мыслей, а ИИ видит только близкое
     assert "Сколько стоила бы большая карта" in trial.page(json.loads(json.dumps(r)))
+    assert r["tree"][0][3] >= 1 and "Карта, как её сложил ИИ" in trial.page(r)
 
 
 def test_correcting_oneself_may_also_answer_the_question():
@@ -195,3 +218,26 @@ def test_correcting_oneself_may_also_answer_the_question():
     e = {"id": 9, "type": "argument", "side": "about", "text": "Не обязательно", "parent_id": 5, "up": "Что делать?"}
     assert trial.judge(s, [e], {}, False, set())[0] == "ok"
     assert trial.judge(s, [dict(e, side="for")], {}, False, set())[0] == "bad"
+
+
+def test_cheaper_model_goes_only_to_the_trial(client, monkeypatch):
+    import time
+
+    from app import facil, trial
+    asked = []
+    monkeypatch.setattr(facil, "enabled", lambda: True)
+    monkeypatch.setattr(trial, "run", lambda which, model="": asked.append((which, model)) or (None, "стоп"))
+    for t in ("/trial 1 sonnet", "/trial 4", "/trial 1 gpt"):
+        private(client, t)
+        time.sleep(.3)
+    assert asked == [(1, "sonnet"), (4, "")]
+
+
+def test_process_gets_the_model_and_the_mode(monkeypatch):
+    from app import trial
+    env = {}
+    monkeypatch.setattr(trial.subprocess, "run", lambda cmd, **kw: env.update(kw["env"], cmd=cmd) or type("P", (), {"stderr": b"", "returncode": 1}))
+    trial.run(1, "sonnet")
+    assert env["MODEL_CHAT_MAP"] == trial.MODELS["sonnet"]
+    trial.run(4)
+    assert env["cmd"][-1] == "big"

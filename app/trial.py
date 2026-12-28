@@ -21,6 +21,7 @@ QUESTION = "Хотели бы вы сами принимать решения, �
 BUDGET = 1.5            # долларов на прогон: ключ общий с живым ботом
 STEP_WAIT = 120         # секунд на одну реплику
 LIMIT = 100 * 60
+MODELS = {"sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5"}       # /trial 1 sonnet: сравнить модель подешевле
 EARLY = (12, 6)         # за первые 12 реплик 6 ошибок — дальше тратить деньги незачем
 ANTI = ("false", "offpoint", "doubt")
 POINT = ("doubt", "false")              # спорит по существу: «не относится к делу» он не говорил
@@ -368,15 +369,15 @@ def page(r: dict) -> str:
 
 # --- запуск из бота ------------------------------------------------------------------------------------
 
-def run(which: int = 1) -> tuple[dict | None, str]:
+def run(which: int = 1, model: str = "") -> tuple[dict | None, str]:
     """Отдельный процесс со своей базой. Ключ ИИ достаётся ему из окружения, токен бота — нет."""
     from . import config
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         out = os.path.join(tmp, "out.json")
         env = {**os.environ, "DB_PATH": os.path.join(tmp, "trial.db"), "BOT_TOKEN": "0:trial", "PUBLIC_URL": "", "ADMIN_IDS": "", "AI_WORKER": "0",
-               "ANTHROPIC_API_KEY": config.ANTHROPIC_API_KEY, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+               "ANTHROPIC_API_KEY": config.ANTHROPIC_API_KEY, **({"MODEL_CHAT_MAP": MODELS[model]} if model else {}), "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
         try:
-            p = subprocess.run([sys.executable, "-m", {1: "app.trial", 2: "app.trial_buttons", 3: "app.trial_growth"}[which], out], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), env=env,
+            p = subprocess.run([sys.executable, "-m", {1: "app.trial", 2: "app.trial_buttons", 3: "app.trial_growth", 4: "app.trial_growth"}[which], out, *(["big"] if which == 4 else [])], cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=LIMIT)
         except subprocess.TimeoutExpired:
             return None, "не уложился в час сорок"

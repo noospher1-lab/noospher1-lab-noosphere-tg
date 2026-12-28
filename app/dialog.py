@@ -27,6 +27,7 @@ import io
 import json
 import logging
 import random
+import re
 import secrets
 import time
 from pathlib import Path
@@ -686,6 +687,8 @@ ADMIN_HELP = """Команды организатора:
 /trial 1 — прогон логики диалога: выдуманные люди переписываются, настоящий ИИ раскладывает, в ответ отчёт с ошибками и ценой
 /trial 2 — прогон кнопок: они же жмут всё подряд. Живой чат оба не трогают, каждый до $1.5 и минут на пять
 /trial 3 — рост карты: сотни выдуманных сообщений, как меняется цена. До $5, минут тридцать
+/trial 4 — только большая карта: цена при тысяче и пяти тысячах мыслей. Центов 80, минут десять
+/trial 1 sonnet или /trial 1 haiku — та же логика на модели подешевле
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
 Ссылка для участников: t.me/{bot}?start=dN
@@ -765,18 +768,18 @@ async def _checkup(send, chat_id):
 _trial_on = False
 
 
-async def _trial(send, bot, chat_id, which):
+async def _trial(send, bot, chat_id, which, model=""):
     """Прогон идёт отдельным процессом: у него своя база, живое обсуждение он не видит."""
     global _trial_on
     from . import trial
     try:
-        r, why = await asyncio.to_thread(trial.run, which)
+        r, why = await asyncio.to_thread(trial.run, which, model)
         if not r:
             await send(chat_id, "Прогон не вышел: " + _esc(why))
             return
         done = [x for x in r["rows"] if x["verdict"] != "skip"]
-        text = f"Прогон 3 закончен. {r['messages']} сообщений, {r['ideas']} мыслей на карте, потрачено ${r['usd']:.2f}." if which == 3 else f"Прогон {which} закончен. Верно {sum(x['verdict'] == 'ok' for x in done)} из {len(done)}, потрачено ${r['usd']:.2f}." + (f" Остановлен раньше: {r['stop']}." if r["stop"] else "")
-        await bot.send_document(chat_id, f"trial-{which}.html", trial.page(r).encode(), caption=text, mime="text/html")
+        text = f"Прогон {which} закончен. {r['messages']} сообщений, {r['ideas']} мыслей на карте, потрачено ${r['usd']:.2f}." if which > 2 else f"Прогон {which}{' ' + model if model else ''} закончен. Верно {sum(x['verdict'] == 'ok' for x in done)} из {len(done)}, потрачено ${r['usd']:.2f}." + (f" Остановлен раньше: {r['stop']}." if r["stop"] else "")
+        await bot.send_document(chat_id, f"trial-{which}{'-' + model if model else ''}.html", trial.page(r).encode(), caption=text, mime="text/html")
     except Exception as e:
         log.warning("прогон не вышел", exc_info=True)
         await send(chat_id, f"Прогон не вышел: {type(e).__name__}.")
@@ -845,14 +848,15 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
         global _trial_on
         if not facil.enabled():
             await send(chat_id, "ИИ не подключён, прогонять нечем.")
-        elif arg not in ("", "1", "2", "3"):
-            raise _Usage("Прогоны: /trial 1 — логика диалога, /trial 2 — кнопки, /trial 3 — рост карты и цена.")
+        elif not re.fullmatch(r"([1-4]?|1 (sonnet|haiku))", arg):
+            raise _Usage("Прогоны: /trial 1 — логика диалога, /trial 2 — кнопки, /trial 3 — рост карты и цена, /trial 4 — только большая карта. "
+                         "Логика на модели подешевле: /trial 1 sonnet, /trial 1 haiku.")
         elif _trial_on:
             await send(chat_id, "Прогон уже идёт. Отчёт придёт сюда.")
         else:
             _trial_on = True
             await send(chat_id, f"Запустил прогон {arg or 1}. Это минут {'тридцать' if arg == '3' else 'пять'}, отчёт придёт сюда. Живой чат работает как обычно, бота пока не перезапускайте.")
-            t = asyncio.create_task(_trial(send, bot, chat_id, int(arg or 1)))
+            t = asyncio.create_task(_trial(send, bot, chat_id, int(arg[:1] or 1), arg[2:]))
             _bg.add(t); t.add_done_callback(_bg.discard)
     elif cmd == "voicetest":
         await send(chat_id, "Проверка: распознаёт ли ваш телефон речь сам, без сервера. Модель весит от 80 до 760 МБ, откройте по Wi-Fi.",
