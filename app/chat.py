@@ -224,8 +224,11 @@ async def build_map(did: int) -> dict:
                 "convinced": len(won.get(e["id"], ())), "gave": left_for(e["id"]), "side": e["side"],
                 # возражает против позиции, а сам в ней: без этого не понять, откуда «против», если все «за»
                 **({"inside": k} if e["side"] == "against" and (k := sum(st["now"].get(x) == e["parent_id"] for x in who.get(e["id"], ()))) else {}),
-                "examples": [out(a) for a in under(e) if a["side"] == "example"],
-                "objections": [out(a) for a in under(e) if a["side"] in TO_ARGUMENT] if e["type"] == "argument" else []}
+                "examples": many(out(a) for a in under(e) if a["side"] == "example"),
+                "objections": many(out(a) for a in under(e) if a["side"] in TO_ARGUMENT) if e["type"] == "argument" else []}
+
+    def many(xs):
+        return sorted(xs, key=lambda a: -a["people"])        # что говорят многие, то и сверху
 
     def sides(args, names):
         return {s: sorted((out(a) for a in args if a["side"] == s), key=lambda a: -a["people"]) for s in names}
@@ -249,8 +252,9 @@ async def build_map(did: int) -> dict:
     proposals = [dict(out(e), **sides(under(e), ("problem", "for", "against", "if")))
                  for e in els if e["type"] == "proposal" and e["id"] not in redir and seen(e)]
     proposals.sort(key=lambda p: -p["people"])
-    questions = [dict(out(e), on=redir.get(e["parent_id"], e["parent_id"]), about=[out(a) for a in under(e)])
+    questions = [dict(out(e), on=redir.get(e["parent_id"], e["parent_id"]), about=many(out(a) for a in under(e)))
                  for e in els if e["type"] == "question" and e["id"] not in redir and seen(e)]
+    questions = many(questions)
     n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden'", (did,))
     return {"positions": positions, "questions": questions, "proposals": proposals, "people": n["n"],
             "moved": sum(n for (a, _), n in st["moves"].items() if by_id.get(a, {}).get("side") != "none")}       # определиться — не передумать
@@ -300,16 +304,19 @@ async def has_posted(did: int, pid: str) -> bool:
 
 
 @router.get("/api/d/{dialog_id}/chat")
-async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, v: int = 0, d: int = 0, m: int = 0,
+async def read(dialog_id: int, after: int = 0, before: int = 0, first: int = 0, v: int = 0, d: int = 0, m: int = 0, ids: str = "",
                x_pass: str | None = Header(None)):
     """Без параметров — последние сообщения и карта. after+v — ждать нового, с d=1 придут только изменения (feed.py).
-    before — более ранние."""
+    before — более ранние. ids — несколько сообщений по номерам: слова людей под мыслью на карте."""
     info, p = await _enter(dialog_id, x_pass)
     pid = p["pid"]
     if info["status"] != "closed" and not (pid in _inside.get(dialog_id, ()) or await _answered(dialog_id, pid)):
         n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=?", (dialog_id,))
         return {"gate": True, "answered": n["n"]}
     _inside.setdefault(dialog_id, set()).add(pid)          # ответ не отзывается, второй раз базу не спрашиваем
+    if ids:
+        want = {int(x) for x in ids.split(",")[:10] if x.isdigit() and len(x) < 12}
+        return {"msgs": [_msg(r, pid) for r in (await feed.get(dialog_id)).rows if r["id"] in want]}
     if before:
         s = await feed.get(dialog_id)
         rows = [r for r in s.rows if r["id"] < before][-PAGE:]

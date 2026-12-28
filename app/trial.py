@@ -239,9 +239,14 @@ class Stage:
         return (await self.ddb._one("SELECT COUNT(*) AS n FROM d_chat_els WHERE dialog_id=? AND active=1", (self.did,)))["n"]
 
     async def result(self, title: str, rows: list, of: int, stop: str) -> dict:
-        from . import config
+        from . import config, snapshot
+        try:            # карта прогона, чтобы её можно было открыть и полистать
+            first = await self.ddb._one("SELECT pid FROM d_chat ORDER BY id LIMIT 1", ())
+            view = await snapshot.build(self.did, first["pid"], "Люди и реплики выдуманы.") if first else ""
+        except Exception as e:
+            view, stop = "", stop or f"снимок карты не собрался: {type(e).__name__} {e}"
         ai = await self.ddb._all("SELECT * FROM d_ai", ())
-        return {"title": title, "rows": rows, "of": of, "stop": stop, "usd": sum(x.get("usd", 0) for x in rows), "sec": time.monotonic() - self.t0, "calls": len(ai),
+        return {"title": title, "view": view, "rows": rows, "of": of, "stop": stop, "usd": sum(x.get("usd", 0) for x in rows), "sec": time.monotonic() - self.t0, "calls": len(ai),
                 "models": sorted({x["model"] for x in ai}), "effort": config.EFFORT_MAP,
                 "tokens": {k: sum(x[k] for x in ai) for k in ("tin", "cread", "cwrite", "tout", "think")}}
 

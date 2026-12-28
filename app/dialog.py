@@ -780,6 +780,8 @@ async def _trial(send, bot, chat_id, which, model=""):
         done = [x for x in r["rows"] if x["verdict"] != "skip"]
         text = f"Прогон {which} закончен. {r['messages']} сообщений, {r['ideas']} мыслей на карте, потрачено ${r['usd']:.2f}." if which > 2 else f"Прогон {which}{' ' + model if model else ''} закончен. Верно {sum(x['verdict'] == 'ok' for x in done)} из {len(done)}, потрачено ${r['usd']:.2f}." + (f" Остановлен раньше: {r['stop']}." if r["stop"] else "")
         await bot.send_document(chat_id, f"trial-{which}{'-' + model if model else ''}.html", trial.page(r).encode(), caption=text, mime="text/html")
+        if r.get("view"):
+            await bot.send_document(chat_id, f"map-{which}{'-' + model if model else ''}.html", r["view"].encode(), caption="Карта и чат этого прогона. Откройте в браузере и листайте, как в боте.", mime="text/html")
     except Exception as e:
         log.warning("прогон не вышел", exc_info=True)
         await send(chat_id, f"Прогон не вышел: {type(e).__name__}.")

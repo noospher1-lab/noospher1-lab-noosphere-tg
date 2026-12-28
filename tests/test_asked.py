@@ -112,3 +112,14 @@ def test_agreeing_without_reply_points_at_the_message_right_before(chat):
     a = say(chat, 1, "да").json()["id"]; settled(chat)
     say(chat, 2, "согласен с вашей позицией"); s = settled(chat)
     assert chat.box["calls"][-1]["new"][0]["after"]["id"] == a and s["map"]["positions"][0]["people"] == 3
+
+
+def test_map_page_can_show_words_that_are_not_loaded(chat, monkeypatch):
+    from app import config
+    chat.box["place"] = brain
+    a = say(chat, 0, "предлагаю").json()["id"]; b = say(chat, 1, "почему?").json()["id"]; settled(chat)
+    r = chat.get(f"/api/d/1/chat?ids={a},{b},999,x", headers=H(chat.p[1])).json()
+    assert [(m["id"], m["text"], m["mine"]) for m in r["msgs"]] == [(a, "предлагаю", False), (b, "почему?", True)] and set(r) == {"msgs"}
+    monkeypatch.setattr(config, "CHAT_FIRST", True)
+    stranger = chat.get(f"/api/d/1/chat?ids={a}", headers=H(chat.p[2])).json()
+    assert "msgs" not in stranger                 # кто ещё не ответил сам, чужих слов не видит

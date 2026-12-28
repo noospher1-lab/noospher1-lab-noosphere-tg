@@ -130,6 +130,8 @@ def test_buttons_run_goes_through_every_step(play, monkeypatch):
     r = play(place)
     assert "\n".join(f"{x['who']} {x['text']}: {x['verdict']} {x['notes']} {x['fine']}" for x in r["rows"] if x["verdict"] != "ok") == ""
     assert len(r["rows"]) == trial_buttons.STEPS and "Прогон 2" in trial.page(r)
+    v = r["view"]                 # карта прогона открывается сама по себе, без сервера и без Телеграма
+    assert 'id="snapshot"' in v and "Люди и реплики выдуманы" in v and "/static/" not in v and "telegram.org" not in v
 
 
 def test_command_runs_it_and_sends_the_page(client, monkeypatch):
@@ -179,6 +181,7 @@ def test_big_map_alone_is_cheap(play, monkeypatch):
         return {"messages": [{"id": m["id"], "places": [{"new": "position", "ref": "p", "text": "Да"}, {"new": "argument", "position": "p", "side": "for", "text": m["text"]}]} for m in p["new"]]}
     r = play(place)
     assert not r["stop"] and [p["map"] > n * .9 for p, n in zip(r["probes"], (1000, 5000))] == [True, True] and r["messages"] <= 22
+    assert 'id="snapshot"' in r["view"]
     assert "Прогон 4" in trial.page(json.loads(json.dumps(r)))
 
 

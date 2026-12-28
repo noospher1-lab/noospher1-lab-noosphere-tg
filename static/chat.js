@@ -5,7 +5,7 @@
 
 const Talk = (() => {
   const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false, out: [], stuck: false,
-    seg: "pos", path: [], spots: [], mine: "waits", names: new Map(), top: 0, end: true };
+    seg: "pos", path: [], spots: [], mine: "waits", names: new Map(), far: new Map(), open: new Set(), top: 0, end: true };
   const list = () => $("talkMsgs"), pane = () => $("talkScroll");
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
@@ -34,7 +34,7 @@ const Talk = (() => {
     $("talkInput").dispatchEvent(new Event("input"));     // высота поля считается, только когда оно видно
     $("talkQuestion").textContent = S.info.question; $("mineNick").textContent = S.me.nick;
     reset(r);
-    if (!store.get("noo-tap")) { store.set("noo-tap", "1"); toast("Нажмите на сообщение, чтобы ответить на него", 6000); }
+    if (!r.closed && !store.get("noo-tap")) { store.set("noo-tap", "1"); toast("Нажмите на сообщение, чтобы ответить на него", 6000); }
     if (T.fromEnd) { const h = T.fromEnd; T.fromEnd = 0; requestAnimationFrame(() => { pane().scrollTop = pane().scrollHeight - h; }); }
     poll(my);
   }
@@ -126,6 +126,7 @@ const Talk = (() => {
   /** Организатор скрыл сообщение: убрать его слова и отсюда, вместе с цитатами в чужих ответах. */
   function forget(states) {
     const HID = "Сообщение скрыто.";
+    for (const [id, st] of Object.entries(states)) if (st.s === "hidden") T.far.delete(+id);
     for (const m of T.msgs.values()) {
       if ((states[m.id] || {}).s === "hidden") m.text = HID;
       if (m.reply && (states[m.reply.id] || {}).s === "hidden" && m.reply.text !== HID) {
@@ -908,7 +909,22 @@ const Talk = (() => {
     WHAT[a.side] ? el("span", { class: "what" }, WHAT[a.side]) : null, el("p", null, a.text), ...gave(a), ...meta(a));
 
   function part(xs, title, cls) {
-    return xs && xs.length ? el("div", { class: "part " + (cls || "") }, el("h2", null, title, el("b", null, xs.length)), ...xs.map(row)) : null;
+    return xs && xs.length ? el("div", { class: "part " + (cls || "") }, el("h2", null, title, el("b", null, xs.length)), ...more(xs, row, "part-" + title)) : null;
+  }
+
+  /** Длинный список: сначала главное, остальное по кнопке. Раскрытое остаётся раскрытым, пока человек на этой странице. */
+  function more(xs, draw, key, first = 10) {
+    const k = `${T.path[T.path.length - 1] || T.seg}:${key}`;
+    if (xs.length <= first + 2 || T.open.has(k)) return xs.map(draw);
+    return [...xs.slice(0, first).map(draw), el("button", { class: "link more", type: "button", onclick: () => { T.open.add(k); drawMap(); } }, `Показать ещё ${xs.length - first}`)];
+  }
+
+  /** Слова людей из сообщений, которых нет на телефоне: чат загружен не весь. */
+  async function fetchFar(ids, id) {
+    const need = ids.filter(i => !T.msgs.has(i) && !T.far.has(i));
+    if (!need.length) return;
+    try { for (const m of (await api(`/chat?ids=${need.join()}`)).msgs) T.far.set(m.id, m); } catch (e) { return; }
+    if (S.screen === "talkmap" && T.path[T.path.length - 1] === id && need.some(i => T.far.has(i))) drawMap();
   }
 
   function drawMap() {
@@ -926,15 +942,15 @@ const Talk = (() => {
       x => { T.seg = x; drawMap(); $("talkmap").scrollTop = 0; });
     const blank = (b, t) => el("div", { class: "blank" }, el("b", null, b), el("span", null, t));
     if (T.seg === "q") {
-      body.replaceChildren(...(m.questions.length ? m.questions.map(q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text), asked(q),
-        el("span", { class: "meta" + (q.about.length ? "" : " warn") }, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"))) :
+      body.replaceChildren(...(m.questions.length ? more(m.questions, q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text), asked(q),
+        qmeta(q)), "all", 30) :
         [blank("Открытых вопросов нет", "Спросите в чате о том, чего не хватает, чтобы решить. Вопрос появится здесь.")]));
       return;
     }
     if (T.seg === "prop") {
       const n = (xs, a, b, c) => xs.length ? num(xs.length, a, b, c) : null;
-      body.replaceChildren(...(m.proposals.length ? m.proposals.map(p => el("button", { class: "arow", type: "button", "data-el": p.id, onclick: () => into(p.id) }, el("p", null, p.text), ...gave(p),
-        el("span", { class: "meta" }, [num(p.people, "поддерживает", "поддерживают", "поддерживают"), n(p.against, "возражение", "возражения", "возражений"), n(p.if, "условие", "условия", "условий"), n(m.questions.filter(q => q.on === p.id), "вопрос", "вопроса", "вопросов")].filter(Boolean).join(" · ")))) :
+      body.replaceChildren(...(m.proposals.length ? more(m.proposals, p => el("button", { class: "arow", type: "button", "data-el": p.id, onclick: () => into(p.id) }, el("p", null, p.text), ...gave(p),
+        el("span", { class: "meta" }, [num(p.people, "поддерживает", "поддерживают", "поддерживают"), n(p.against, "возражение", "возражения", "возражений"), n(p.if, "условие", "условия", "условий"), n(m.questions.filter(q => q.on === p.id), "вопрос", "вопроса", "вопросов")].filter(Boolean).join(" · "))), "all", 30) :
         [blank("Предложений пока нет", "Напишите в чат, что стоило бы сделать. Предложение появится здесь.")]));
       return;
     }
@@ -956,7 +972,10 @@ const Talk = (() => {
   const target = q => q.on && T.els.get(q.on);
   const asked = q => target(q) ? el("span", { class: "meta" }, `${{ prop: "К предложению", pos: "К позиции", q: "К вопросу" }[target(q).type] || "К доводу"}: «${cut(target(q).type === "pos" ? short(q.on) : target(q).text, 60)}»`) : null;
   const qrow = q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text),
-    el("span", { class: "meta" + (q.about.length ? "" : " warn") }, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"));
+    qmeta(q));
+  /** Сколько людей спрашивают: одного не пишем, это и так ясно. */
+  const qmeta = q => el("span", { class: "meta" + (q.about.length ? "" : " warn") },
+    [q.people > 1 ? num(q.people, "человек спрашивает", "человека спрашивают", "человек спрашивают") : null, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"].filter(Boolean).join(" · "));
 
   /** Страница одной мысли: позиции, довода, вопроса или предложения. Устроены одинаково. */
   function page(id) {
@@ -977,20 +996,22 @@ const Talk = (() => {
     else if (e.type === "arg") out.push(...gave(x), el("p", { class: "count" }, x.people ? [el("b", null, x.people), " " + plural(x.people, "человек так считает", "человека так считают", "человек так считают") + inside(x)] : "Сейчас за этим никто не стоит"),
       x.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(x.convinced)}`) : null);
     out.push(part(x.problem, "Какую проблему решает"), part(x.for, e.lost ? "Чего не хватает, чтобы решить" : e.type === "pos" ? "Почему" : "За", "for"), part(x.against, "Против", "against"),
-      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), asks.length ? el("div", { class: "part asked" }, el("h2", null, "Вопросы", el("b", null, asks.length)), ...asks.map(qrow)) : null, part(x.examples, "Примеры"),
+      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), asks.length ? el("div", { class: "part asked" }, el("h2", null, "Вопросы", el("b", null, asks.length)), ...more(asks, qrow, "asks")) : null, part(x.examples, "Примеры"),
       ...(x.prior || []).map(p => el("div", { class: "part" }, el("h2", null, "Ответы на прежние слова", el("b", null, p.objections.length)), el("p", { class: "chq" }, el("s", null, p.text)), ...p.objections.map(row))));
     if (e.type === "q" && !x.about.length) out.push(el("p", { class: "empty" }, "На это пока никто не ответил."));
     if (e.type === "pos" && !["for", "against", "if", "examples"].some(k => x[k].length)) out.push(el("p", { class: "empty" }, "Причин пока не назвали."));
     // откуда это взялось: сами сообщения. У позиции их не показываем, они и так разобраны на доводы
     if (e.type !== "pos" && x.msgs.length) {
-      const from = [...x.msgs].reverse(), theirs = from.map(i => T.msgs.get(i)).find(m => m && !m.mine) || null;
+      const from = [...x.msgs].reverse(), theirs = from.map(i => T.msgs.get(i) || T.far.get(i)).find(m => m && !m.mine) || null;
       out.push(el("div", { class: "part" }, el("h2", null, "В чате", el("b", null, from.length)), ...from.slice(0, 5).map(i => {
-        const m = T.msgs.get(i);
-        return el("button", { class: "mini", type: "button", onclick: () => goTo(i) }, m ? [el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.mine ? "Вы" : m.nick), el("span", null, m.text)] : el("span", null, `Сообщение №${i}`));
+        const m = T.msgs.get(i) || T.far.get(i);
+        return el("button", { class: "mini", type: "button", onclick: () => goTo(i) }, m ? [el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.mine ? "Вы" : m.nick), el("span", null, m.text)] : el("span", null, "Загружаю…"));
       })));
       if (theirs && !T.closed) out.push(el("button", { class: "primary", type: "button", onclick: async () => { await goTo(theirs.id); setReply(theirs); } }, e.type === "prop" ? "Поддержать или возразить" : "Ответить"));
     }
+    if (e.type === "q" && x.people > 1) out.splice(2, 0, el("p", { class: "count" }, el("b", null, x.people), " " + plural(x.people, "человек спрашивает", "человека спрашивают", "человек спрашивают")));
     $("talkmapBody").replaceChildren(...out.filter(Boolean));
+    if (e.type !== "pos") fetchFar([...x.msgs].reverse().slice(0, 5), id);
   }
 
   /** Нажали на вопрос сверху: раскрыть его целиком. */
