@@ -74,7 +74,7 @@ async def build(did: int) -> dict:
         add(p, "Belief", **({"undecided": True} if p["undecided"] else {}),
             **({"movedFrom": [{"position": iri("element", c["id"]), "count": c["n"]} for c in p["came"]]} if p["came"] else {}))
     for q in m["questions"]:
-        add(q, "Question")
+        add(q, "Question", **({"inResponseTo": iri("element", q["on"]), "relation": "asks"} if q["on"] else {}))
     for x in m["proposals"]:
         add(x, "Proposal")
     for p in m["positions"] + m["proposals"] + m["questions"]:

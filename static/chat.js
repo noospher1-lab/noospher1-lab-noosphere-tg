@@ -632,7 +632,7 @@ const Talk = (() => {
         el("p", { class: "only" }, "Это видите только вы. Пока вы не решили, ответ лежит на карте отдельно, в «Ответах на прежние слова».")]);
       return box;
     }
-    const title = { against: c.side ? `Довод за «${cut(c.side, 40)}». Что вы скажете?` : c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: c.lost ? "Что вам нужно узнать, чтобы решить?" : "Почему вы так думаете?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
+    const title = { against: c.side ? `Довод за «${cut(c.side, 40)}». Что вы скажете?` : c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: c.lost ? "Что вам нужно узнать, чтобы решить?" : "Почему вы так думаете?", reply: `${c.msg.nick} ${T.els.get(c.el)?.type === "q" ? "спрашивает вас" : "отвечает вам"}` }[c.kind];
     box.append(...[el("b", null, title),
       c.yours ? el("div", { class: "yours" }, el("b", null, "Вы"), el("span", null, c.yours)) : null,
       c.kind === "why" ? el("p", null, c.lost ? "Вы пока не определились, и это нормально. Ваш вопрос встанет на карту, и другие смогут на него ответить." : `Ваша позиция: «${c.text}». Причину вы пока не назвали.`) : null,
@@ -888,7 +888,7 @@ const Talk = (() => {
       x => { T.seg = x; drawMap(); $("talkmap").scrollTop = 0; });
     const blank = (b, t) => el("div", { class: "blank" }, el("b", null, b), el("span", null, t));
     if (T.seg === "q") {
-      body.replaceChildren(...(m.questions.length ? m.questions.map(q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text),
+      body.replaceChildren(...(m.questions.length ? m.questions.map(q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text), asked(q),
         el("span", { class: "meta" + (q.about.length ? "" : " warn") }, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"))) :
         [blank("Открытых вопросов нет", "Спросите в чате о том, чего не хватает, чтобы решить. Вопрос появится здесь.")]));
       return;
@@ -896,7 +896,7 @@ const Talk = (() => {
     if (T.seg === "prop") {
       const n = (xs, a, b, c) => xs.length ? num(xs.length, a, b, c) : null;
       body.replaceChildren(...(m.proposals.length ? m.proposals.map(p => el("button", { class: "arow", type: "button", "data-el": p.id, onclick: () => into(p.id) }, el("p", null, p.text), ...gave(p),
-        el("span", { class: "meta" }, [num(p.people, "поддерживает", "поддерживают", "поддерживают"), n(p.against, "возражение", "возражения", "возражений"), n(p.if, "условие", "условия", "условий")].filter(Boolean).join(" · ")))) :
+        el("span", { class: "meta" }, [num(p.people, "поддерживает", "поддерживают", "поддерживают"), n(p.against, "возражение", "возражения", "возражений"), n(p.if, "условие", "условия", "условий"), n(m.questions.filter(q => q.on === p.id), "вопрос", "вопроса", "вопросов")].filter(Boolean).join(" · ")))) :
         [blank("Предложений пока нет", "Напишите в чат, что стоило бы сделать. Предложение появится здесь.")]));
       return;
     }
@@ -914,6 +914,12 @@ const Talk = (() => {
       [blank("Карта пока пустая", "Она растёт сама, когда люди пишут в чат.")]));
   }
 
+  /** Вопрос к чьей-то мысли: к какой именно. */
+  const target = q => q.on && T.els.get(q.on);
+  const asked = q => target(q) ? el("span", { class: "meta" }, `${{ prop: "К предложению", pos: "К позиции" }[target(q).type] || "К доводу"}: «${cut(target(q).type === "pos" ? short(q.on) : target(q).text, 60)}»`) : null;
+  const qrow = q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text),
+    el("span", { class: "meta" + (q.about.length ? "" : " warn") }, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"));
+
   /** Страница одной мысли: позиции, довода, вопроса или предложения. Устроены одинаково. */
   function page(id) {
     const e = T.els.get(id), x = e.n, parent = T.path[T.path.length - 2], pe = parent && T.els.get(parent);
@@ -922,9 +928,10 @@ const Talk = (() => {
     const own = typeof e.chip === "number" ? `«${short(e.chip)}»` : "";
     const kind = e.type === "pos" ? "Позиция" : e.type === "prop" ? "Предложение" : e.type === "q" ? "Вопрос" :
       { for: own ? `Довод за ${own}` : "Довод за", against: own ? `Довод против ${own}` : "Довод против", if: "Условие", example: "Пример", problem: "Какую проблему решает", about: "Ответ на вопрос" }[e.side] || WHAT[e.side] || "Возражение";
-    const objected = pe && pe.type === "arg";
+    const objected = pe && pe.type === "arg" && e.type === "arg", asks = T.map.questions.filter(q => q.on === id);
     const out = [el("span", { class: "kind k-" + (e.side || e.type) }, kind + (x.own ? " · слова автора" : "")),
-      objected ? el("button", { class: "onto", type: "button", onclick: up }, e.onto || pe.text) : null,
+      objected ? el("button", { class: "onto", type: "button", onclick: up }, e.onto || pe.text) :
+        e.type === "q" && target(x) && parent !== x.on ? el("button", { class: "onto", type: "button", onclick: () => into(x.on) }, asked(x)) : null,
       el("h1", null, e.lost ? "Пока не определились" : e.text)];
     if (e.type === "pos") out.push(el("p", { class: "count" }, el("b", null, x.people), ` из ${T.map.people} в чате`), ...moves(x).map(t => el("span", { class: "gave" }, t)),
       x.reasons.length ? el("details", { class: "why" }, el("summary", null, "Почему передумали"), x.reasons.map(r => el("p", null, r.text))) : null);
@@ -932,7 +939,7 @@ const Talk = (() => {
     else if (e.type === "arg") out.push(...gave(x), el("p", { class: "count" }, x.people ? [el("b", null, x.people), " " + plural(x.people, "человек так считает", "человека так считают", "человек так считают") + inside(x)] : "Сейчас за этим никто не стоит"),
       x.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(x.convinced)}`) : null);
     out.push(part(x.problem, "Какую проблему решает"), part(x.for, e.lost ? "Чего не хватает, чтобы решить" : e.type === "pos" ? "Почему" : "За", "for"), part(x.against, "Против", "against"),
-      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), part(x.examples, "Примеры"),
+      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), asks.length ? el("div", { class: "part asked" }, el("h2", null, "Вопросы", el("b", null, asks.length)), ...asks.map(qrow)) : null, part(x.examples, "Примеры"),
       ...(x.prior || []).map(p => el("div", { class: "part" }, el("h2", null, "Ответы на прежние слова", el("b", null, p.objections.length)), el("p", { class: "chq" }, el("s", null, p.text)), ...p.objections.map(row))));
     if (e.type === "q" && !x.about.length) out.push(el("p", { class: "empty" }, "На это пока никто не ответил."));
     if (e.type === "pos" && !["for", "against", "if", "examples"].some(k => x[k].length)) out.push(el("p", { class: "empty" }, "Причин пока не назвали."));

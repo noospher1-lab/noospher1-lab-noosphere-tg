@@ -115,7 +115,7 @@ async def _ask(did: int, pid: str, el: int, msg: int) -> None:
         return                                          # за прежними словами стоит кто-то ещё: спор с ним продолжается
     for old in [a for a, t in b.redir.items() if t == b.redir[el]]:
         for k in await _kids(b, old):
-            if b.els[k]["side"] in ("example", "problem"):
+            if b.els[k]["type"] == "question" or b.els[k]["side"] in ("example", "problem"):
                 continue
             for who in {l["pid"] for l in b.links.get(k, ()) if (l["pid"], k) not in b.dropped} - {pid}:
                 at = next(l["id"] for l in reversed(b.links[k]) if l["pid"] == who)

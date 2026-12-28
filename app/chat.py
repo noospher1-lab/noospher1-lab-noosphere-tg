@@ -242,7 +242,7 @@ async def build_map(did: int) -> dict:
     proposals = [dict(out(e), **sides(under(e), ("problem", "for", "against", "if")))
                  for e in els if e["type"] == "proposal" and e["id"] not in redir and seen(e)]
     proposals.sort(key=lambda p: -p["people"])
-    questions = [dict(out(e), about=[out(a) for a in under(e)])
+    questions = [dict(out(e), on=redir.get(e["parent_id"], e["parent_id"]), about=[out(a) for a in under(e)])
                  for e in els if e["type"] == "question" and e["id"] not in redir and seen(e)]
     n = await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat WHERE dialog_id=? AND state<>'hidden'", (did,))
     return {"positions": positions, "questions": questions, "proposals": proposals, "people": n["n"],
@@ -518,7 +518,9 @@ async def _slot(did: int, e: dict, to) -> tuple:
     """Куда поставить слова автора: to — "same", "question", "proposal" или {"position": id} — причина за эту позицию."""
     if to == "same":
         return e["type"], e["parent_id"], e["side"]
-    if to in ("question", "proposal"):
+    if to == "question":        # возражал чужой мысли, а на деле спрашивал: вопрос остаётся к ней же
+        return to, e["parent_id"] if e["side"] in cards.OBJECTIONS + ("against", "if") else None, None
+    if to == "proposal":
         return to, None, None
     q = to.get("position") if isinstance(to, dict) else None
     if type(q) is int and await ddb._one("SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND active=1 AND type='position' AND side IS NOT 'none'", (q, did)):
@@ -894,7 +896,7 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
     data = await facil.place_messages({
         "question": d["question"],
         "map": [{"id": e["id"], "type": e["type"], "text": e["text"], **({"undecided": True} if e["side"] == "none" else {}), **({"hidden": True} if e["text"] == MASK else {}),
-                 **({} if e["type"] != "argument" else {"question": e["parent_id"]} if e["side"] == "about" else
+                 **({"to": e["parent_id"]} if e["type"] == "question" and e["parent_id"] in els else {} if e["type"] != "argument" else {"question": e["parent_id"]} if e["side"] == "about" else
                     {} if e["parent_id"] not in els else
                     {els[e["parent_id"]]["type"]: e["parent_id"], "side": e["side"]})}
                 for e in els.values() if e["id"] in show],
@@ -972,7 +974,8 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
                 elif p and x.get("side") in ON_POSITION:
                     eid = await add("argument", x.get("text"), p["id"], x["side"])
             elif kind == "question":
-                eid = await add("question", x.get("text"))
+                to = el(x.get("to"))        # вопрос к чьей-то мысли стоит под ней, но виден и среди всех вопросов
+                eid = await add("question", x.get("text"), to["id"] if to and to["type"] != "question" else None)
             elif kind == "proposal":
                 eid = await add("proposal", x.get("text"))
             if eid:
