@@ -6,8 +6,8 @@ from html import escape as h
 
 from . import chat, dialog_db as ddb, guard, journal
 
-SIDES = {"for": "довод за", "against": "довод против", "about": "к вопросу", "if": "условие", "problem": "проблема", "example": "пример", "false": "оспаривает основание",
-         "offpoint": "оспаривает связь с выводом", "doubt": "возражение"}
+SIDES = {"for": "довод за", "against": "довод против", "about": "к вопросу", "if": "условие", "problem": "проблема", "example": "пример", "false": "возражение: это не так",
+         "offpoint": "возражение: не относится к делу", "doubt": "возражение"}
 TYPES = {"position": "позиция", "question": "вопрос", "proposal": "предложение"}
 STATES = {"pending": "ИИ ещё не разобрал", "ignored": "ИИ решил: не по делу", "detached": "автор снял с карты", "hidden": "скрыто организатором"}
 WHAT = {"place": "Раскладка по карте", "check": "Проверка перед отправкой", "talk": "Разговор с ИИ", "summary": "Формулировка позиции", "other": "Прочее"}

@@ -32,7 +32,7 @@ def oracle(broken=()):
                     places.append({"new": "proposal", "ref": name, "text": name})
                 else:
                     side = (w.get("sides") or ("against",))[0]
-                    kind = {"about": "question", "false": "argument"}.get(side) or ("position" if to in ("да", "нет") else "proposal")
+                    kind = {"about": "question", "false": "argument", "offpoint": "argument", "doubt": "argument"}.get(side) or ("position" if to in ("да", "нет") else "proposal")
                     places.append({"new": "argument", kind: ref, "side": side, "text": name})
             out.append({"id": m["id"], "places": places})
         return {"messages": out}

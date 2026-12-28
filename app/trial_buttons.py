@@ -224,6 +224,7 @@ async def scenario(r: Run) -> None:
         mid = await talk("g2", G, "Это и сейчас видно, есть открытый портал с бюджетом", parent_id=ids["v"])
         s.row["got"] = await r.st.places(mid)
         s.ok(await r.one(mid, "argument", *trial.ANTI), "легло возражением")
+        s.ok(not await r.one(mid, "argument", "offpoint"), "не записано, будто он сказал «не относится к делу»")
     async with r.step(V, "«Изменить» → «Скажу точнее»: Хочу не просто видеть расходы, а решать, на что идут мои налоги", "Изменить") as s:
         old = s.need(await r.one(ids["v"], "argument", "for"), "У Веры нет довода на карте")
         x = await api(V, "/chat/change", {"msg": ids["v"], "el": old["id"], "how": "reword", "text": "Хочу не просто видеть расходы, а решать, на что идут мои налоги", "key": "trial-reword-0001"})
