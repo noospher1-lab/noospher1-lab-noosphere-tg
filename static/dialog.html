@@ -6,14 +6,17 @@
 <meta name="referrer" content="no-referrer">
 <title>Обсуждение</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/static/dialog.css?v=15">
+<link rel="stylesheet" href="/static/dialog.css?v=16">
 </head>
 <body>
 <header id="top">
   <div class="who"><span class="nick" id="nick"></span><span class="round" id="roundBadge" hidden></span></div>
   <button type="button" class="ghost" id="mapBtn" hidden>Карта</button>
-  <button type="button" class="ghost" id="menuBtn" hidden>Ещё</button>
 </header>
+<div id="qbar" hidden>
+  <button type="button" id="qbtn" aria-expanded="false" aria-controls="qfull"><span id="talkQuestion"></span><i aria-hidden="true"></i></button>
+  <div id="qfull" hidden></div>
+</div>
 
 <!-- вход -->
 <section id="welcome" class="screen" hidden>
@@ -87,12 +90,6 @@
 
 <!-- общий чат -->
 <section id="talk" class="screen" hidden>
-  <div class="talkhead">
-    <div class="qline"><span id="talkQuestion"></span></div>
-    <div class="striphead"><h2>Карта мнений</h2><span id="talkPeople"></span><button type="button" id="talkAll">Открыть карту</button></div>
-    <div id="talkStrip"></div>
-    <button type="button" id="talkWaits" hidden>Ждут вашего ответа <b id="talkWaitsN"></b></button>
-  </div>
   <div id="talkScroll">
     <button type="button" class="link small" id="talkOlder" hidden>Показать раньше</button>
     <div id="talkEmpty" hidden><p>Пока никто не написал. Начните вы: что думаете и почему?</p></div>
@@ -114,21 +111,26 @@
   <div class="composer hint" id="talkClosed" hidden>Обсуждение завершено. Чат и карта открыты для чтения.</div>
 </section>
 
-<!-- карта чата -->
-<div id="shade" hidden></div>
-<section id="talkmap" class="screen sheet" role="dialog" aria-label="Карта мнений" hidden>
-  <div class="sheethead"><i></i><b>Карта мнений</b><button type="button" class="sheetx" aria-label="Закрыть">×</button></div>
+<!-- карта: сначала обзор, вглубь по нажатию -->
+<section id="talkmap" class="screen tabscreen" aria-label="Карта мнений" hidden>
+  <div id="mapHead"></div>
   <div id="talkmapBody"></div>
-  <button type="button" class="secondary" id="mapWaits">Что говорит другая сторона</button>
 </section>
 
-<!-- ждут вашего ответа -->
-<section id="waits" class="screen sheet" role="dialog" aria-labelledby="waitsTitle" hidden>
-  <div class="sheethead"><i></i><b id="waitsTitle"></b><button type="button" class="sheetx" aria-label="Закрыть">×</button></div>
-  <p class="hint" id="waitsHint">Срока нет: можно подумать и вернуться. Этот список видите только вы. Раз в день бот присылает в Телеграм общую сводку.</p>
-  <div id="waitsBody"></div>
-  <div id="waitsMore"></div>
+<!-- моё: что ждёт ответа и своя история -->
+<section id="mine" class="screen tabscreen" aria-label="Моё" hidden>
+  <div class="minehead"><div><b id="mineNick"></b><span>Под этим ником вас видят здесь</span></div><button type="button" class="ghost" id="menuBtn">Ещё</button></div>
+  <div class="segs" id="mineSeg" role="tablist"></div>
+  <div id="waits">
+    <div id="waitsBody"></div>
+    <div id="waitsMore"></div>
+  </div>
+  <div id="history" hidden></div>
 </section>
+
+<!-- действия с сообщением -->
+<div id="ctx" hidden><div id="ctxBox" role="menu"></div></div>
+<div id="shade" hidden></div>
 
 <!-- меню -->
 <section id="menu" class="screen sheet" role="dialog" aria-label="Ещё" hidden>
@@ -230,10 +232,16 @@
   <button type="button" class="primary" id="doneHome">На главную</button>
 </section>
 
+<nav id="tabs" hidden>
+  <button type="button" data-tab="talk"><i class="ic chat"></i><span>Чат</span></button>
+  <button type="button" data-tab="talkmap"><i class="ic mapi"></i><span>Карта</span></button>
+  <button type="button" data-tab="mine"><i class="ic me"></i><span>Моё</span><b id="mineN" hidden></b></button>
+</nav>
+
 <div class="toast" id="toast" role="status" hidden></div>
 <div class="busy" id="busy" hidden><i></i><span id="busyText"></span></div>
 <script src="/static/fly.js?v=3"></script>
-<script src="/static/chat.js?v=14"></script>
-<script src="/static/dialog.js?v=15"></script>
+<script src="/static/chat.js?v=15"></script>
+<script src="/static/dialog.js?v=16"></script>
 </body>
 </html>

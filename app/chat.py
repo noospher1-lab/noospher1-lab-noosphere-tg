@@ -25,7 +25,7 @@ import time
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 
-from . import alarm, cards, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, stance
+from . import alarm, cards, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, mine, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -401,6 +401,15 @@ async def more(dialog_id: int, x_pass: str | None = Header(None)):
     """Все доводы против позиции человека, которые ему ещё не приносили."""
     d, p = await _enter(dialog_id, x_pass)
     return await cards.more(dialog_id, p["pid"]) if d["status"] != "closed" else {"more": [], "undecided": False}
+
+
+@router.get("/api/d/{dialog_id}/chat/mine")
+async def history(dialog_id: int, x_pass: str | None = Header(None)):
+    """«Моя история»: видит только сам человек."""
+    d, p = await _enter(dialog_id, x_pass)
+    if d["status"] != "closed" and not await _answered(dialog_id, p["pid"]):
+        raise HTTPException(409, "Сначала ответьте на вопрос сами.")
+    return await mine.build(dialog_id, p["pid"])
 
 
 @router.post("/api/d/{dialog_id}/chat/card")

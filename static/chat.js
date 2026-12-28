@@ -4,10 +4,13 @@
 "use strict";
 
 const Talk = (() => {
-  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false, out: [], stuck: false };
+  const T = { v: 0, msgs: new Map(), states: {}, map: null, els: new Map(), older: false, reply: null, closed: false, panels: new Map(), cards: [], card: null, agreeing: null, loop: 0, sending: false, out: [], stuck: false,
+    seg: "pos", path: [], spots: [], mine: "waits", flags: new Map(), names: new Map(), top: 0, end: true };
   const list = () => $("talkMsgs"), pane = () => $("talkScroll");
   const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
   const people = n => `${n} ${plural(n, "человек", "человека", "человек")}`;
+  const whom = n => `${n} ${plural(n, "человека", "человек", "человек")}`;            // переубедил кого
+  const num = (n, a, b, c) => `${n} ${plural(n, a, b, c)}`;
   const ids = () => [...T.msgs.keys()];
   const hue = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
 
@@ -29,8 +32,9 @@ const Talk = (() => {
     show("talk"); track("chat");
     if (!T.sending) T.out = Out.load("chat").map(o => Object.assign(o, { st: "failed" }));
     $("talkInput").dispatchEvent(new Event("input"));     // высота поля считается, только когда оно видно
-    $("talkQuestion").textContent = S.info.question;
+    $("talkQuestion").textContent = S.info.question; $("mineNick").textContent = S.me.nick;
     reset(r);
+    if (!store.get("noo-tap")) { store.set("noo-tap", "1"); toast("Нажмите на сообщение, чтобы ответить на него", 6000); }
     if (T.fromEnd) { const h = T.fromEnd; T.fromEnd = 0; requestAnimationFrame(() => { pane().scrollTop = pane().scrollHeight - h; }); }
     poll(my);
   }
@@ -87,7 +91,14 @@ const Talk = (() => {
   }
 
   /** Уходим из чата: запомнить место, чтобы вернуть туда же. */
-  function leave() { T.loop++; T.fromEnd = atEnd() ? 0 : pane().scrollHeight - pane().scrollTop; }
+  function leave() {
+    T.loop++;
+    if (S.screen === "talk") T.fromEnd = atEnd() ? 0 : pane().scrollHeight - pane().scrollTop;
+  }
+
+  /** Переключились на другую вкладку: у спрятанного чата прокрутка пропадает, запоминаем её сами. */
+  function away() { document.querySelectorAll(".thought").forEach(x => x.remove()); T.end = atEnd(); T.top = pane().scrollTop; }
+  function returned() { if (T.end) { $("talkDown").hidden = true; pane().scrollTop = pane().scrollHeight; } else pane().scrollTop = T.top; T.end = false; }
 
   async function poll(my) {
     let fail = 0;
@@ -141,38 +152,51 @@ const Talk = (() => {
     return Object.assign({}, r, { states, map });
   }
 
-  function keepArg(a, chip) {
-    T.els.set(a.id, { text: a.text, chip, side: a.side });
-    a.objections.concat(a.examples).forEach(o => keepArg(o, chip));
+  function keepArg(a, chip, up) {
+    T.els.set(a.id, { text: a.text, chip, side: a.side, n: a, up, type: "arg" });
+    a.objections.concat(a.examples).forEach(o => keepArg(o, chip, a.id));
   }
+
+  // «Да, хочу сам принимать решения…» в списках зовём просто «Да», если такая позиция одна
+  const HEAD = /^(скорее да|скорее нет|да|нет|так|ні|за|против|проти|частично|частково|yes|no)(?:\s*[,.:;—–]\s*(.*)|\s*)$/is;
+  const cut = (t, n) => t.length > n ? t.slice(0, n - 2).trim() + "…" : t;
+  function nameAll(ps) {
+    const heads = new Map(ps.map(p => [p.id, p.undecided ? null : HEAD.exec(p.text)])), n = {};
+    for (const h of heads.values()) if (h) n[h[1].toLowerCase()] = (n[h[1].toLowerCase()] || 0) + 1;
+    T.names = new Map(ps.map(p => {
+      const h = heads.get(p.id);
+      return [p.id, p.undecided ? { head: "Пока не определились", rest: "" } : h && n[h[1].toLowerCase()] === 1 ? { head: h[1], rest: h[2] || "" } : { head: p.text, rest: "" }];
+    }));
+  }
+  const short = id => cut((T.names.get(id) || T.els.get(id) && { head: T.els.get(id).text } || { head: "другая позиция" }).head, 40);
 
   function takeMap(r) {
     T.stuck = !!r.stuck; T.full = !!r.full; T.map = r.map; T.v = r.v; T.closed = r.closed; T.cards = r.cards || [];
     T.els = new Map();
     for (const p of r.map.positions) {
-      T.els.set(p.id, { text: p.text, chip: p.id, lost: p.undecided });
-      for (const a of [...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, p.id);
+      T.els.set(p.id, { text: p.text, chip: p.id, lost: p.undecided, n: p, type: "pos" });
+      for (const a of [...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, p.id, p.id);
     }
     for (const p of r.map.proposals) {
-      T.els.set(p.id, { text: p.text, chip: "pr" });
-      for (const a of [...p.problem, ...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, "pr");
+      T.els.set(p.id, { text: p.text, chip: "pr", n: p, type: "prop" });
+      for (const a of [...p.problem, ...p.for, ...p.against, ...p.if, ...p.examples]) keepArg(a, "pr", p.id);
     }
     for (const q of r.map.questions) {
-      T.els.set(q.id, { text: q.text, chip: "q" });
-      for (const a of q.about) keepArg(a, "q");
+      T.els.set(q.id, { text: q.text, chip: "q", n: q, type: "q" });
+      for (const a of q.about) keepArg(a, "q", q.id);
     }
+    nameAll(r.map.positions);
     $("talkComposer").hidden = r.closed; $("talkClosed").hidden = !r.closed;
-    $("talkPeople").textContent = r.map.people ? people(r.map.people) : "";
-    drawStrip();
-    if (S.screen === "talkmap") drawMap(); else $("talkmapBody").replaceChildren();
-    if (S.screen === "waits") drawWaits();
-    $("talkWaits").hidden = !T.cards.length; $("talkWaitsN").textContent = T.cards.length;
+    drawMap();
+    $("mineN").hidden = !T.cards.length; $("mineN").textContent = T.cards.length;
+    if (S.screen === "mine") { drawSeg(); drawWaits(); if (T.mine === "history") loadHistory(); }
+    if (!$("qfull").hidden) drawQuestion();
   }
 
   function reset(r) {
     T.msgs = new Map(r.msgs.map(m => [m.id, m])); T.states = r.states; T.older = r.older;
     takeMap(r);
-    list().replaceChildren(...r.msgs.map(view)); drawOut();
+    list().replaceChildren(...r.msgs.map(view)); group(); drawOut();
     $("talkOlder").hidden = !T.older;
     empty(); toEnd();
   }
@@ -188,7 +212,7 @@ const Talk = (() => {
       const old = was[id];
       if (T.msgs.has(+id) && old && old.s === "pending" && st.s === "linked") st.els.forEach(e => flying.push([+id, e]));
     }
-    const before = chipCounts();
+    const before = counts();
     takeMap(r);
     for (const id of T.msgs.keys()) {
       const a = was[id], b = r.states[id];
@@ -197,10 +221,10 @@ const Talk = (() => {
     }
     if (hadCard && hadCard !== (inline() || {}).at && T.msgs.has(hadCard)) foot(hadCard);
     for (const m of fresh) { T.msgs.set(m.id, m); list().append(view(m)); }
-    drawOut();
+    group(); drawOut();
     empty();
     if (stick || fresh.some(m => m.mine)) toEnd(); else if (fresh.length) $("talkDown").hidden = false;
-    if (S.screen === "talk") fly(flying, before);
+    if (S.screen !== "talkmap") fly(flying, before);
   }
 
   async function older() {
@@ -210,7 +234,7 @@ const Talk = (() => {
     const h = pane().scrollHeight;
     T.msgs = new Map([...r.msgs.map(m => [m.id, m]), ...T.msgs]);
     Object.assign(T.states, r.states); T.older = r.older;
-    list().prepend(...r.msgs.map(view));
+    list().prepend(...r.msgs.map(view)); group();
     $("talkOlder").hidden = !T.older;
     pane().scrollTop += pane().scrollHeight - h;
     return true;
@@ -219,7 +243,7 @@ const Talk = (() => {
   // --- сообщения --------------------------------------------------------------------
 
   const node = id => list().querySelector(`[data-id="${id}"]`);
-  const atEnd = () => pane().scrollHeight - pane().scrollTop - pane().clientHeight < 80;
+  const atEnd = () => S.screen !== "talk" && T.end || pane().scrollHeight - pane().scrollTop - pane().clientHeight < 80;
   // --- отправка: видно, ушло сообщение или нет. Само повторно ничего не уходит ----------
 
   function drawOut() {
@@ -259,31 +283,41 @@ const Talk = (() => {
   }
 
   function toEnd() { $("talkDown").hidden = true; requestAnimationFrame(() => { pane().scrollTop = pane().scrollHeight; }); }
+
+  /** Подряд от одного человека: ник один раз, сообщения ближе друг к другу. */
+  function group() {
+    let last = null;
+    for (const n of list().children) {
+      const m = T.msgs.get(+n.dataset.id), own = m && (m.mine ? "me" : m.nick);
+      n.classList.toggle("cont", !!own && own === last); last = own;
+    }
+  }
   function empty() { $("talkEmpty").hidden = T.msgs.size + T.out.length > 0; }
 
   function view(m) {
     const hidden = (T.states[m.id] || {}).s === "hidden";
     const box = el("div", { class: "tmsg" + (m.mine ? " me" : "") + (hidden ? " gone" : ""), "data-id": m.id },
-      el("div", { class: "bub" },
+      el("div", { class: "bub", ...(hidden ? {} : { tabindex: "0", "aria-haspopup": "menu", onclick: e => tapped(e, m), onkeydown: e => { if (e.key === "Enter" && e.target === e.currentTarget) openMenu(m); } }) },
         m.mine ? null : el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.nick),
         m.reply ? el("button", { class: "quote" + (m.reply.part ? " part" : ""), type: "button", onclick: () => goTo(m.reply.id, m.reply.part && m.reply.text) },
           el("b", null, m.reply.nick), el("span", null, m.reply.text)) : null,
         m.via_ai || m.first ? el("span", { class: "via" }, [m.first && "первый ответ, ещё без чужих мнений", m.via_ai && "собран с ИИ"].filter(Boolean).join(" · ")) : null,
-        el("div", { class: "txt" }, hidden ? "Сообщение скрыто." : m.text)),
+        el("div", { class: "txt" }, hidden ? "Сообщение скрыто." : m.text),
+        m.mine && !hidden ? el("span", { class: "tick", "aria-label": "Отправлено" }, "✓") : null),
       el("div", { class: "tfoot" }));
     fillFoot(box.lastChild, m, T.states[m.id]);
+    if (!hidden) swipe(box, m);
     return box;
   }
 
   /** Каждая мысль подписана словом: человеку сразу видно, чем её посчитал ИИ. */
   const KIND = { for: "За", against: "Против", if: "Условие", example: "Пример", problem: "Проблема", about: "К вопросу", false: "Возражение", offpoint: "Возражение", doubt: "Возражение" };
-  const brief = id => { const t = (T.els.get(id) || { text: "" }).text; return t.length > 30 ? t.slice(0, 28).trim() + "…" : t; };
   /** Довод без позиции рядом непонятно за что: тогда называем её. */
   function kindName(e, on) {
     const own = typeof e.chip === "number" ? T.els.get(e.chip) : null;
     if (own && own.lost && e.side === "for") return "Чего не хватает: ";
-    if (own && e.side === "for") return on.includes(e.chip) ? "Почему: " : `За «${brief(e.chip)}»: `;
-    if (own && e.side === "against") return `Против «${brief(e.chip)}»: `;
+    if (own && e.side === "for") return on.includes(e.chip) ? "Почему: " : `За «${short(e.chip)}»: `;
+    if (own && e.side === "against") return `Против «${short(e.chip)}»: `;
     return kindWord(e);
   }
   const kindWord = e => (e.side ? (e.chip === "pr" && { for: "За предложение", against: "Против предложения" }[e.side] || KIND[e.side]) : e.chip === "q" ? "Вопрос" : e.chip === "pr" ? "Предложение" : "Позиция") + ": ";
@@ -293,13 +327,11 @@ const Talk = (() => {
   function fillFoot(f, m, st) {
     f.replaceChildren();
     if (!st || st.s === "hidden") return;
-    const left = (st.gave || []).map(o => o.id), on = st.els.filter(id => T.els.has(id) && !left.includes(id)), mayFix = m.mine && st.s === "linked" && !T.closed;
+    const left = (st.gave || []).map(o => o.id), on = st.els.filter(id => T.els.has(id) && !left.includes(id));
     for (const id of on) {
       const e = T.els.get(id);
       f.append(el("button", { class: "onmap", type: "button", onclick: () => openMap(id) },
-        el("i", { class: "k " + (e.side || (e.chip === "q" || e.chip === "pr" ? e.chip : "p")) }), el("span", null, el("b", null, kindName(e, on)), e.text)));
-      // мыслей несколько — каждую можно снять отдельно
-      if (mayFix && on.length > 1) f.append(el("button", { class: "wrong", type: "button", onclick: () => detach(m.id, id) }, "Поняли не так"));
+        el("i", { class: "k " + (e.side || (e.chip === "q" || e.chip === "pr" ? e.chip : "p")) }), el("span", null, el("b", null, kindName(e, on)), e.type === "pos" ? short(id) : e.text)));
     }
     if (st.off && !T.closed) f.append(el("div", { class: "off" }, el("span", null, "Вы сняли с карты. Само сообщение осталось в чате."),
       ...st.off.map(o => el("div", null, el("s", null, o.text), el("button", { type: "button", onclick: e => restore(m.id, o.id, e.target) }, "Вернуть")))));
@@ -309,29 +341,79 @@ const Talk = (() => {
     const c = inline();
     if (c && c.at === m.id && !st.ask && !T.closed) f.append(cardBox(c));
     if (st.s === "pending") f.append(T.stuck ? el("span", { class: "only" }, m.mine ? "Ещё не разобрано: ИИ сейчас не отвечает. Разберём позже сами, писать заново не нужно." : "Ещё не разобрано") : el("span", { class: "reading" }, "ИИ читает"));
-    const row = el("div", { class: "row" });
-    if (!T.closed) row.append(el("button", { type: "button", onclick: () => setReply(m) }, "Ответить"));
-    if (mayFix && on.length < 2) row.append(el("button", { type: "button", onclick: () => detach(m.id) }, "Поняли не так"));
-    if (m.mine) row.append(el("span", null, "Отправлено"));
-    else row.append(el("button", { type: "button", onclick: () => askFlag(m, row) }, "Личные данные?"));
-    row.append(el("span", null, "№" + m.id));
-    f.append(row);
+    if (T.flags.has(m.id)) f.append(T.flags.get(m.id));
+  }
+
+  // --- нажали на сообщение: что с ним можно сделать ------------------------------------
+
+  function tapped(e, m) {
+    const s = getSelection();
+    if (e.target.closest(".quote") || s && !s.isCollapsed) return;
+    openMenu(m);
+  }
+
+  function openMenu(m) {
+    const st = T.states[m.id], n = node(m.id);
+    if (!st || !n || st.s === "hidden") return;
+    const on = st.els.filter(id => T.els.has(id) && !(st.gave || []).some(o => o.id === id));
+    const item = (text, f, cls) => el("button", { type: "button", role: "menuitem", class: cls || null, onclick: () => { closeMenu(); f(); } }, text);
+    const fix = m.mine && st.s === "linked" && !T.closed;
+    const box = $("ctxBox");
+    box.replaceChildren(...[
+      T.closed ? null : item("Ответить", () => setReply(m)),
+      item("Скопировать", async () => { try { await navigator.clipboard.writeText(m.text); toast("Скопировано"); } catch (e) { toast("Не получилось скопировать. Зажмите текст и выделите его."); } }),
+      ...(fix ? on.length < 2 ? [item("Поняли не так", () => detach(m.id))] : on.map(id => item(`Поняли не так: «${cut(T.els.get(id).text, 34)}»`, () => detach(m.id, id))) : []),
+      m.mine ? null : item("Здесь личные данные", () => askFlag(m)),
+      el("span", { class: "num" }, `Сообщение №${m.id}`)].filter(Boolean));
+    $("ctx").hidden = false;
+    if (tg && S.screen === "talk") tg.BackButton.show();
+    n.classList.add("held");
+    const b = n.querySelector(".bub").getBoundingClientRect(), w = box.offsetWidth, h = box.offsetHeight;
+    box.style.left = Math.max(8, Math.min(innerWidth - w - 8, m.mine ? b.right - w : b.left)) + "px";
+    box.style.top = (b.bottom + 6 + h < innerHeight - 8 ? Math.max(8, b.bottom + 6) : Math.max(8, Math.min(b.top - h - 6, innerHeight - h - 8))) + "px";
+    box.querySelector("button").focus({ preventScroll: true });
+  }
+
+  function closeMenu() {
+    if ($("ctx").hidden) return false;
+    $("ctx").hidden = true; list().querySelectorAll(".held").forEach(n => n.classList.remove("held"));
+    if (tg && S.screen === "talk") tg.BackButton.hide();
+    return true;
+  }
+
+  /** Потянул сообщение влево — ответить, как в Телеграме. */
+  function swipe(box, m) {
+    let x0 = null, y0 = 0, dx = 0;
+    const end = () => {
+      if (x0 === null) return;
+      x0 = null; box.style.transform = "";
+      if (dx < -54) { haptic("success"); setReply(m); }
+    };
+    box.addEventListener("touchstart", e => { x0 = T.closed || e.touches.length !== 1 ? null : e.touches[0].clientX; y0 = e.touches[0].clientY; dx = 0; }, { passive: true });
+    box.addEventListener("touchmove", e => {
+      if (x0 === null) return;
+      const x = e.touches[0].clientX - x0, y = e.touches[0].clientY - y0;
+      if (dx === 0 && Math.abs(y) > 10 && Math.abs(y) > Math.abs(x)) { x0 = null; return; }
+      if (x < -12 || dx) { dx = Math.min(0, x); box.style.transform = `translateX(${Math.max(-72, dx)}px)`; }
+    }, { passive: true });
+    box.addEventListener("touchend", end); box.addEventListener("touchcancel", () => { dx = 0; end(); });
   }
 
   /** Жалоба сама ничего не убирает: бот перечитает сообщение и скроет его, если там правда личное. */
-  function askFlag(m, row) {
-    if (row.parentNode.querySelector(".flagbox")) return;
-    const box = el("div", { class: "flagbox" }), done = text => box.replaceChildren(el("span", { class: "only" }, text));
+  function askFlag(m) {
+    const drop = () => { T.flags.delete(m.id); box.remove(); };
+    const box = el("div", { class: "flagbox" }), done = text => box.replaceChildren(el("span", { class: "only" }, text), el("button", { type: "button", onclick: drop }, "Понятно"));
     const go = async () => {
-      done("Проверяем…");
+      box.replaceChildren(el("span", { class: "only" }, "Проверяем…"));
       try {
         const { verdict } = await api("/chat/flag", { method: "POST", wait: 60000, body: { id: m.id } });
         done({ private: "Да, личное. Сообщение скрыто.", none: "Проверили: личных данных не нашли.", wait: "Проверка сейчас не отвечает. Организатору написали." }[verdict]);
       } catch (e) { done(e.message); }
     };
     box.append(el("span", null, "Здесь адрес, телефон, чей-то аккаунт или имя частного человека?"),
-      el("button", { type: "button", onclick: go }, "Да, проверить"), el("button", { type: "button", onclick: () => box.remove() }, "Нет"));
-    row.after(box);
+      el("button", { type: "button", onclick: go }, "Да, проверить"), el("button", { type: "button", onclick: drop }, "Нет"));
+    T.flags.set(m.id, box); foot(m.id);
+    box.scrollIntoView({ block: "nearest" });
   }
 
   async function keepArgument(id, btn) {
@@ -371,7 +453,7 @@ const Talk = (() => {
     const box = el("div", { class: "ask" });
     const go = yes => answerAsk("/chat/shift", { id: a.id, yes }, box);
     box.append(el("b", null, "Вы передумали?"),
-      el("p", null, `Ваша позиция: «${a.from}». Теперь: «${a.to}»?`),
+      el("p", null, `Было: «${T.names.has(a.from_id) ? short(a.from_id) : a.from}». Теперь: «${T.names.has(a.to_id) ? short(a.to_id) : a.to}»?`),
       el("div", { class: "acts" },
         el("button", { class: "primary", type: "button", onclick: () => go(true) }, "Да, передумал(а)"),
         el("button", { class: "secondary", type: "button", onclick: () => go(false) }, "Нет, позиция прежняя")),
@@ -422,13 +504,13 @@ const Talk = (() => {
     const btn = (cls, text, f) => el("button", { class: cls, type: "button", onclick: f }, text);
     if (T.agreeing === c.id) {
       box.append(el("b", null, c.lost ? "Согласны. Вы определились?" : "Согласны. Что это меняет?"), el("p", { class: "fix" }, c.text),
-        el("div", { class: "acts" }, ...c.moves.map(p => btn("secondary", `Да, теперь: «${p.text}»`, () => cardAct({ id: c.id, act: "agree", to: p.id }, box))),
+        el("div", { class: "acts" }, ...c.moves.map(p => btn("secondary", `Да, теперь я здесь: «${short(p.id)}»`, () => cardAct({ id: c.id, act: "agree", to: p.id }, box))),
           c.mine ? btn("secondary", `Позиция прежняя, но свой довод «${c.mine.text}» снимаю`, () => cardAct({ id: c.id, act: "agree", drop: true }, box)) : null,
           btn("primary", c.mine ? "Замечание верное, но мой довод в силе" : "Нет, согласен только с этим", () => cardAct({ id: c.id, act: "agree" }, box)),
           btn("link small", "Назад", () => { T.agreeing = null; redraw(c); })));
       return box;
     }
-    const title = { against: c.side ? `Довод за «${c.side}». Что вы скажете?` : c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: c.lost ? "Что вам нужно узнать, чтобы решить?" : "Почему вы так думаете?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
+    const title = { against: c.side ? `Довод за «${cut(c.side, 40)}». Что вы скажете?` : c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: c.lost ? "Что вам нужно узнать, чтобы решить?" : "Почему вы так думаете?", reply: `${c.msg.nick} отвечает вам` }[c.kind];
     box.append(...[el("b", null, title),
       c.yours ? el("div", { class: "yours" }, el("b", null, "Вы"), el("span", null, c.yours)) : null,
       c.kind === "why" ? el("p", null, c.lost ? "Вы пока не определились, и это нормально. Ваш вопрос встанет на карту, и другие смогут на него ответить." : `Ваша позиция: «${c.text}». Причину вы пока не назвали.`) : null,
@@ -438,48 +520,77 @@ const Talk = (() => {
       el("div", { class: "acts two" },
         btn("primary", "Ответить", () => { show("talk"); setReply(T.msgs.get(c.msg.id) || c.msg, null, c.id); }),
         c.agree ? btn("secondary", "Согласен", () => { T.agreeing = c.id; if (c.moves.length || c.mine) redraw(c); else cardAct({ id: c.id, act: "agree" }, box); }) : null,
-        c.status === "new" ? btn("secondary", "Подумаю", async () => { if (await cardAct({ id: c.id, act: "later" }, box)) toast("Отложено. Лежит в «Ждут вашего ответа», срока нет."); }) : null,
+        c.status === "new" ? btn("secondary", "Подумаю", async () => { if (await cardAct({ id: c.id, act: "later" }, box)) toast("Отложено. Лежит во вкладке «Моё», срока нет."); }) : null,
         btn("secondary", "Пропустить", () => cardAct({ id: c.id, act: "skip" }, box))),
       c.kind === "reply" ? null : el("p", { class: "only" }, c.kind === "why" ? "Вопрос видите только вы. Ответ уйдёт в общий чат." : "Эту карточку видите только вы. Ответ уйдёт в общий чат.")].filter(Boolean));
     return box;
   }
 
-  function redraw(c) { if (S.screen === "waits") drawWaits(); else if (c.at) foot(c.at); }
+  function redraw(c) { if (S.screen === "mine") drawWaits(); else if (c.at) foot(c.at); }
 
-  function drawWaits() {
-    const body = $("waitsBody"), cs = [...T.cards].reverse();
-    body.replaceChildren(...cs.map(cardBox));
-    waitsTitle();
+  // --- вкладка «Моё» --------------------------------------------------------------------
+
+  const seg = (box, items, now, pick) => box.replaceChildren(...items.map(([id, name, n]) =>
+    el("button", { type: "button", role: "tab", "aria-selected": String(id === now), onclick: () => pick(id) }, name, n ? el("b", null, n) : null)));
+
+  function drawSeg() {
+    seg($("mineSeg"), [["waits", "Ждут ответа", T.cards.length], ["history", "Моя история", 0]], T.mine, x => { T.mine = x; openMine(); });
+    $("waits").hidden = T.mine !== "waits"; $("history").hidden = T.mine !== "history";
   }
 
-  /** Никто не ждёт — так и не пишем: сразу показываем, что говорят другие. */
-  function waitsTitle() {
-    const some = T.cards.length, more = $("waitsMore").querySelector(".morerow");
-    $("waitsTitle").textContent = some ? "Ждут вашего ответа" : T.lost ? "Доводы, чтобы определиться" : "Что говорит другая сторона";
-    $("waitsHint").hidden = !some;
-    const h = $("waitsMore").querySelector("h3"); if (h) h.hidden = !some;
-    const none = $("waitsNone"); if (none) none.hidden = !!(some || more);
+  function openMine(which) {
+    if (which) T.mine = which;
+    show("mine"); drawSeg(); track(T.mine);
+    if (T.mine === "waits") { drawWaits(); loadMore(); } else loadHistory();
+  }
+
+  function drawWaits() {
+    // человек сейчас пишет или выбирает — карточки пересобираются, но место на экране остаётся
+    $("waitsBody").replaceChildren(...(T.cards.length ? [...T.cards].reverse().map(cardBox) : [el("div", { class: "blank" }, el("b", null, "Никто не ждёт вашего ответа"),
+      el("span", null, "Когда вам ответят или возразят, это появится здесь. Срока на ответ нет."))]));
   }
 
   /** Сами приносим по одному, но всё остальное человек может взять сам. */
-  async function openWaits() {
-    show("waits"); drawWaits(); track("waits");
-    const box = $("waitsMore"); box.replaceChildren();
-    if (T.closed) return;
+  async function loadMore() {
+    const box = $("waitsMore");
+    if (T.closed) { box.replaceChildren(); return; }
     try {
       const { more, undecided } = await api("/chat/more");
-      T.lost = undecided;
-      box.append(el("p", { class: "empty", id: "waitsNone", hidden: true }, "Здесь появятся доводы других людей, на которые вы ещё не отвечали."));
-      if (more.length) box.append(el("h3", null, undecided ? "Доводы, чтобы определиться" : "Что говорит другая сторона"), ...more.map(x => {
-        const row = el("div", { class: "morerow" });
-        row.append(el("p", null, x.text), el("button", { class: "secondary", type: "button", onclick: async () => {
-          const r = await cardAct({ act: "take", el: x.el }, row);
-          if (r) { show("talk"); setReply(T.msgs.get(r.card.msg.id) || r.card.msg, null, r.card.id); }
-        } }, "Ответить"));
-        return row;
-      }));
-      waitsTitle();
+      if (S.screen !== "mine") return;
+      box.replaceChildren(...(more.length ? [el("h2", null, undecided ? "Доводы, чтобы определиться" : "Что говорит другая сторона"),
+        el("p", { class: "hint" }, "На эти доводы ещё никто не ответил. Можно взять любой.")] : []),
+        ...more.map(x => {
+          const row = el("div", { class: "morerow" }, el("div", null, el("p", null, x.text), el("span", { class: "meta" }, `${x.nick} · ${people(x.people)}`)));
+          row.append(el("button", { class: "secondary", type: "button", onclick: async () => {
+            const r = await cardAct({ act: "take", el: x.el }, row);
+            if (r) { row.remove(); show("talk"); setReply(T.msgs.get(r.card.msg.id) || r.card.msg, null, r.card.id); }
+          } }, "Ответить"));
+          return row;
+        }));
     } catch (e) { toast(e.message); }
+  }
+
+  const day = hour => hour ? new Date(hour * 3600000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" }) : "";
+
+  async function loadHistory() {
+    let h;
+    try { h = await api("/chat/mine"); } catch (e) { toast(e.message); return; }
+    if (S.screen !== "mine" || T.mine !== "history") return;
+    const by = c => c.by_text ? el("button", { class: "hby", type: "button", disabled: !T.els.has(c.by), onclick: () => openMap(c.by) }, el("span", null, "Убедил довод"), c.by_text) : null;
+    const name = (id, text) => T.names.has(id) ? short(id) : cut(text, 60);
+    const change = c => el("article", { class: "hcard" },
+      el("div", { class: "hway" }, ...(c.kind === "drop" ? [el("b", null, "Довод снят, позиция прежняя")] : c.kind === "chose" ? [el("b", null, "Определились: " + name(c.to, c.to_text))] :
+        [el("s", null, name(c.from, c.from_text)), el("i", { "aria-label": "стало" }, "→"), el("b", null, name(c.to, c.to_text))]), el("time", null, day(c.hour))),
+      c.kind === "drop" ? el("p", null, c.text) : null, by(c), c.reason ? el("p", { class: "hwhy" }, `Ваши слова: «${c.reason}»`) : null);
+    const state = a => !a.hits ? "никто не возразил" : num(a.hits, "возражение", "возражения", "возражений") + ", " + (a.answered === a.hits ? "вы ответили" : a.answered ? `ответили на ${a.answered}` : "вы не ответили");
+    $("history").replaceChildren(...[
+      el("p", { class: "hint" }, "Это видите только вы."),
+      el("h2", null, "Где вы передумали"),
+      ...(h.changes.length ? h.changes.map(change) : [el("p", { class: "empty" }, "Пока нигде. Если чей-то довод вас убедит, здесь останется, что вы думали раньше и почему передумали.")]),
+      el("h2", null, "Ваши доводы"),
+      ...(h.args.length ? h.args.map(a => el("button", { class: "arow", type: "button", onclick: () => openMap(a.el) }, el("p", null, a.text),
+        el("span", { class: "meta" + (a.hits > a.answered ? " warn" : "") }, state(a)))) : [el("p", { class: "empty" }, "Вы пока не назвали причин.")]),
+      h.won ? el("p", { class: "hwon" }, "Ваши доводы переубедили ", el("b", null, whom(h.won))) : null].filter(Boolean));
   }
 
   function refresh(id) {
@@ -582,86 +693,144 @@ const Talk = (() => {
     catch (e) { toast(e.message); }
   }
 
-  // --- карта над чатом --------------------------------------------------------------
+  // --- карта: обзор, а вглубь — по нажатию -----------------------------------------------
 
-  const chip = id => $("talkStrip").querySelector(`[data-chip="${id}"]`);
-  function chipCounts() {
+  function counts() {
     const c = {};
-    $("talkStrip").querySelectorAll("[data-chip]").forEach(x => { c[x.dataset.chip] = +x.dataset.n; });
+    if (!T.map) return c;
+    for (const p of T.map.positions) c[p.id] = p.people;
+    c.pr = T.map.proposals.length; c.q = T.map.questions.length;
     return c;
   }
 
-  function drawStrip() {
-    const s = $("talkStrip"), x = s.scrollLeft;
-    const item = (id, n, text, cls) => el("button", { type: "button", class: cls, "data-chip": id, "data-n": n,
-      onclick: () => openMap(id) }, el("b", null, n), el("span", null, text));
-    const m = T.map;
-    s.replaceChildren(...m.positions.filter(p => !p.undecided).map(p => item(p.id, p.people, p.text, "")));
-    m.positions.filter(p => p.undecided && p.people).forEach(p => s.append(item(p.id, p.people, plural(p.people, "пока не определился", "пока не определились", "пока не определились"), "q lost")));
-    if (m.proposals.length) s.append(item("pr", m.proposals.length, plural(m.proposals.length, "предложение", "предложения", "предложений"), "q pr"));
-    if (m.questions.length) s.append(item("q", m.questions.length, plural(m.questions.length, "открытый вопрос", "открытых вопроса", "открытых вопросов"), "q"));
-    if (!s.children.length) s.append(el("span", { class: "none" }, "Здесь появятся мнения из чата"));
-    s.scrollLeft = x;
+  /** Открыть карту: целиком или сразу страницу одной мысли. Назад — по её же ветке. */
+  function openMap(id) {
+    if (typeof id === "number" && T.els.has(id)) {
+      const path = [];
+      for (let x = id; x; x = T.els.get(x).up) path.unshift(x);
+      T.path = path; T.spots = []; T.seg = { pr: "prop", q: "q" }[T.els.get(id).chip] || "pos";
+    }
+    show("talkmap"); drawMap(); $("talkmap").scrollTop = 0; unseen(false); track("map");
   }
 
-  function openMap(focus) {
-    show("talkmap"); drawMap(); track("map");
-    const n = focus && $("talkmapBody").querySelector(`[data-el="${focus}"]`);
-    for (let d = n; d && (d = d.closest("details")); d = d.parentElement) d.open = true;
-    if (n) { n.scrollIntoView({ block: "center" }); n.classList.add("hot"); setTimeout(() => n.classList.remove("hot"), 1800); }
+  function into(id) { T.spots[T.path.length] = $("talkmap").scrollTop; T.path.push(id); drawMap(); $("talkmap").scrollTop = 0; }
+
+  /** Кнопка «назад»: на шаг выше по карте, потом в чат. */
+  function up() {
+    if (S.screen === "talkmap" && T.path.length) { T.path.pop(); drawMap(); $("talkmap").scrollTop = T.spots[T.path.length] || 0; }
+    else show("talk");
+  }
+
+  const WHAT = { false: "Основание оспаривают", offpoint: "Говорят, что к делу не относится" };
+  /** Кто-то отказался от довода: сколько людей и где они теперь. Кто именно, не пишем. */
+  const gave = x => (x.gave || []).map(g => el("span", { class: "gave" },
+    `${g.won ? plural(g.n, "Переубеждён", "Переубеждены", "Переубеждены") : plural(g.n, "Передумал", "Передумали", "Передумали")}: ${g.n}, ` +
+    (g.to ? `теперь «${short(g.to)}»` : "позиция прежняя")));
+  const moves = p => [...p.came.map(x => `${plural(x.n, "Пришёл", "Пришли", "Пришли")} ${x.n} из «${short(x.id)}»`),
+    ...p.left.map(x => `${plural(x.n, "Ушёл", "Ушли", "Ушли")} ${x.n} в «${short(x.id)}»`)];
+
+  function meta(a) {
+    const parts = [a.people ? people(a.people) : null, a.objections && a.objections.length ? num(a.objections.length, "возражение", "возражения", "возражений") : null,
+      a.examples && a.examples.length ? num(a.examples.length, "пример", "примера", "примеров") : null].filter(Boolean);
+    return [parts.length ? el("span", { class: "meta" }, parts.join(" · ")) : null, a.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(a.convinced)}`) : null];
+  }
+
+  const row = a => el("button", { class: "arow" + (a.people ? "" : " empty"), type: "button", "data-el": a.id, onclick: () => into(a.id) },
+    WHAT[a.side] ? el("span", { class: "what" }, WHAT[a.side]) : null, el("p", null, a.text), ...gave(a), ...meta(a));
+
+  function part(xs, title, cls) {
+    return xs && xs.length ? el("div", { class: "part " + (cls || "") }, el("h2", null, title, el("b", null, xs.length)), ...xs.map(row)) : null;
   }
 
   function drawMap() {
+    if (S.screen !== "talkmap") { $("talkmapBody").replaceChildren(); return; }
+    while (T.path.length && !T.els.has(T.path[T.path.length - 1])) T.path.pop();        // мысль сняли с карты
+    const box = $("talkmap"), at = box.scrollTop, id = T.path[T.path.length - 1];
+    $("mapHead").replaceChildren(); $("mapHead").className = id ? "deep" : "segs";
+    if (id) page(id); else overview();
+    box.scrollTop = at;
+  }
+
+  function overview() {
     const m = T.map, body = $("talkmapBody");
-    const src = (x, label) => x.msgs.length ? el("button", { class: "src", type: "button", onclick: () => goTo(x.msgs[x.msgs.length - 1]) },
-      label ? `${label}: ${x.msgs.length}` : `${x.msgs.length} ${plural(x.msgs.length, "сообщение", "сообщения", "сообщений")} в чате`) : null;
-    const name = id => (T.els.get(id) || { text: "другая позиция" }).text;
-    const move = (xs, word) => xs.map(x => el("span", null, `${word} «${name(x.id)}»: `, el("b", null, x.n)));
-    const WHAT = { false: "Основание оспаривают", offpoint: "Связь с выводом оспаривают", doubt: "Возражают" };
-    const won = x => x.convinced ? el("span", { class: "conv" }, `переубедил: ${x.convinced}`) : null;
-    const cut = t => t.length > 60 ? t.slice(0, 58).trim() + "…" : t;
-    /** Кто-то отказался от довода: сколько людей и где они теперь. Кто именно, не пишем. */
-    const gave = x => (x.gave || []).map(g => el("span", { class: "gave" },
-      `${g.won ? plural(g.n, "Переубеждён", "Переубеждены", "Переубеждены") : plural(g.n, "Передумал", "Передумали", "Передумали")}: ${g.n}, ` +
-      (g.to ? `теперь «${cut(name(g.to))}»` : "позиция прежняя")));
-    const count = x => x.people || "–";
-    const objs = a => a.objections.map(o => el("div", { class: "about obj" + (o.people ? "" : " empty"), "data-el": o.id },
-      el("span", { class: "what" }, `${WHAT[o.side] || WHAT.doubt}: ${count(o)}`), el("p", null, o.text), ...gave(o), won(o), src(o), exs(o), objs(o)));
-    const exs = a => a.examples.length ? el("details", { class: "exs" }, el("summary", null, `Примеры: ${a.examples.length}`),
-      a.examples.map(o => el("div", { class: "about", "data-el": o.id }, el("p", null, o.text), src(o), objs(o)))) : null;
-    const WHY = [["problem", "Какую проблему решает"], ["for", "За"], ["against", "Против"], ["if", "При условии"]];
-    const moves = p => p.came.length || p.left.length ? el("div", { class: "moves" }, move(p.came, "Пришли из"), move(p.left, "Ушли в"),
-      p.reasons.length ? el("details", null, el("summary", null, "Почему передумали"), p.reasons.map(r => el("p", null, r.text))) : null) : null;
-    const args = (p, side, title) => p[side].length ? el("div", { class: "side " + side }, el("h3", null, title),
-      p[side].map(a => el("div", { class: "arg" + (a.people ? "" : " empty"), "data-el": a.id }, el("b", null, count(a)), el("div", null, el("p", null, a.text), ...gave(a), won(a), src(a), exs(a), objs(a))))) : null;
-    const top = Math.max(1, m.people);
-    const ps = [...m.positions].sort((a, b) => a.undecided - b.undecided || b.people - a.people || a.id - b.id);
-    body.replaceChildren(el("p", { class: "question" }, S.info.question),
-      ...(m.moved ? [el("p", { class: "moved" }, plural(m.moved, "Передумал ", "Передумали ", "Передумали "), el("b", null, m.moved), ` из ${m.people}`)] : []),
-      ...ps.map(p => el("article", { class: "pcard" + (p.undecided ? " lost" : ""), "data-el": p.id },
-        el("div", { class: "t" }, p.text),
-        el("div", { class: "stat" }, el("span", null, el("b", null, p.people), ` из ${m.people} в чате`)),
-        el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
-        moves(p), args(p, "for", p.undecided ? "Чего не хватает, чтобы решить" : "За"), args(p, "against", "Против"), args(p, "if", "При условии"), exs(p),
-        src(p, "Сообщения, где названа эта позиция"))));
-    if (m.proposals.length) body.append(el("article", { class: "pcard", "data-el": "pr" }, el("div", { class: "t" }, "Предложения"),
-      el("p", { class: "hint" }, "Что люди предлагают сделать. Чтобы поддержать или возразить, ответьте на сообщение в чате."),
-      m.proposals.map(p => el("div", { class: "prop", "data-el": p.id }, el("p", { class: "ptext" }, p.text),
-        el("div", { class: "stat" }, el("span", null, el("b", null, p.people), " " + plural(p.people, "поддерживает", "поддерживают", "поддерживают"))),
-        src(p), WHY.map(([k, title]) => args(p, k, title)), exs(p)))));
-    if (m.questions.length) body.append(el("article", { class: "pcard", "data-el": "q" }, el("div", { class: "t" }, "Открытые вопросы"),
-      m.questions.map(q => el("div", { class: "arg", "data-el": q.id }, el("b", null, "?"), el("div", null, el("p", null, q.text), src(q),
-        q.about.map(a => el("div", { class: "about", "data-el": a.id }, el("p", null, a.text), src(a), objs(a))))))));
-    if (!ps.length && !m.questions.length && !m.proposals.length) body.append(el("p", { class: "empty" }, "Карта пока пустая. Она растёт сама, когда люди пишут в чат."));
-    else body.append(el("p", { class: "hint" }, "ИИ раскладывает сообщения и может ошибиться. Если вас поняли не так, нажмите «Поняли не так» под своим сообщением."));
+    seg($("mapHead"), [["pos", "Позиции", 0], ["q", "Вопросы", m.questions.length], ["prop", "Предложения", m.proposals.length]], T.seg,
+      x => { T.seg = x; drawMap(); $("talkmap").scrollTop = 0; });
+    const blank = (b, t) => el("div", { class: "blank" }, el("b", null, b), el("span", null, t));
+    if (T.seg === "q") {
+      body.replaceChildren(...(m.questions.length ? m.questions.map(q => el("button", { class: "arow", type: "button", "data-el": q.id, onclick: () => into(q.id) }, el("p", null, q.text),
+        el("span", { class: "meta" + (q.about.length ? "" : " warn") }, q.about.length ? num(q.about.length, "ответ", "ответа", "ответов") : "пока без ответа"))) :
+        [blank("Открытых вопросов нет", "Спросите в чате о том, чего не хватает, чтобы решить. Вопрос появится здесь.")]));
+      return;
+    }
+    if (T.seg === "prop") {
+      const n = (xs, a, b, c) => xs.length ? num(xs.length, a, b, c) : null;
+      body.replaceChildren(...(m.proposals.length ? m.proposals.map(p => el("button", { class: "arow", type: "button", "data-el": p.id, onclick: () => into(p.id) }, el("p", null, p.text),
+        el("span", { class: "meta" }, [num(p.people, "поддерживает", "поддерживают", "поддерживают"), n(p.against, "возражение", "возражения", "возражений"), n(p.if, "условие", "условия", "условий")].filter(Boolean).join(" · ")))) :
+        [blank("Предложений пока нет", "Напишите в чат, что стоило бы сделать. Предложение появится здесь.")]));
+      return;
+    }
+    const ps = [...m.positions].sort((a, b) => a.undecided - b.undecided || b.people - a.people || a.id - b.id), top = Math.max(1, m.people);
+    body.replaceChildren(...(ps.length ? [
+      ...ps.map(p => {
+        const nm = T.names.get(p.id), why = p.for.length + p.against.length + p.if.length;
+        return el("button", { class: "pos" + (p.undecided ? " lost" : "") + (p.people ? "" : " empty"), type: "button", "data-el": p.id, onclick: () => into(p.id) },
+          el("div", { class: "ptop" }, el("b", null, nm.head), el("span", { class: "n" }, p.people)),
+          nm.rest ? el("span", { class: "rest" }, nm.rest[0].toUpperCase() + nm.rest.slice(1)) : null,
+          el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
+          el("span", { class: "meta" }, [p.undecided ? null : why ? num(why, "довод", "довода", "доводов") : "причин пока не назвали", ...moves(p)].filter(Boolean).join(" · ")));
+      }),
+      el("p", { class: "hint foot" }, `В чате ${people(m.people)}. ` + (m.moved ? `${plural(m.moved, "Передумал", "Передумали", "Передумали")}: ${m.moved}. ` : "") + "Мысли раскладывает ИИ и может ошибиться. Если вас поняли не так, нажмите на своё сообщение в чате.")] :
+      [blank("Карта пока пустая", "Она растёт сама, когда люди пишут в чат.")]));
+  }
+
+  /** Страница одной мысли: позиции, довода, вопроса или предложения. Устроены одинаково. */
+  function page(id) {
+    const e = T.els.get(id), x = e.n, parent = T.path[T.path.length - 2], pe = parent && T.els.get(parent);
+    const back = !pe ? { pos: "Позиции", q: "Вопросы", prop: "Предложения" }[T.seg] : pe.type === "pos" ? short(parent) : { prop: "Предложение", q: "Вопрос" }[pe.type] || "Довод";
+    $("mapHead").append(el("button", { class: "goback", type: "button", onclick: up }, el("i", { "aria-hidden": "true" }), back));
+    const own = typeof e.chip === "number" ? `«${short(e.chip)}»` : "";
+    const kind = e.type === "pos" ? "Позиция" : e.type === "prop" ? "Предложение" : e.type === "q" ? "Вопрос" :
+      { for: own ? `Довод за ${own}` : "Довод за", against: own ? `Довод против ${own}` : "Довод против", if: "Условие", example: "Пример", problem: "Какую проблему решает", about: "Ответ на вопрос" }[e.side] || WHAT[e.side] || "Возражение";
+    const objected = pe && pe.type === "arg";
+    const out = [el("span", { class: "kind k-" + (e.side || e.type) }, kind),
+      objected ? el("button", { class: "onto", type: "button", onclick: up }, pe.text) : null,
+      el("h1", null, e.lost ? "Пока не определились" : e.text)];
+    if (e.type === "pos") out.push(el("p", { class: "count" }, el("b", null, x.people), ` из ${T.map.people} в чате`), ...moves(x).map(t => el("span", { class: "gave" }, t)),
+      x.reasons.length ? el("details", { class: "why" }, el("summary", null, "Почему передумали"), x.reasons.map(r => el("p", null, r.text))) : null);
+    else if (e.type === "prop") out.push(el("p", { class: "count" }, el("b", null, x.people), " " + plural(x.people, "поддерживает", "поддерживают", "поддерживают")));
+    else if (e.type === "arg") out.push(...gave(x), el("p", { class: "count" }, x.people ? [el("b", null, x.people), " " + plural(x.people, "человек так считает", "человека так считают", "человек так считают")] : "Сейчас за этим никто не стоит"),
+      x.convinced ? el("span", { class: "conv" }, `Переубедил ${whom(x.convinced)}`) : null);
+    out.push(part(x.problem, "Какую проблему решает"), part(x.for, e.lost ? "Чего не хватает, чтобы решить" : e.type === "pos" ? "Почему" : "За", "for"), part(x.against, "Против", "against"),
+      part(x.if, "При условии"), part(x.about, "Ответы"), part(x.objections, "Возражения", "against"), part(x.examples, "Примеры"));
+    if (e.type === "q" && !x.about.length) out.push(el("p", { class: "empty" }, "На это пока никто не ответил."));
+    if (e.type === "pos" && !["for", "against", "if", "examples"].some(k => x[k].length)) out.push(el("p", { class: "empty" }, "Причин пока не назвали."));
+    // откуда это взялось: сами сообщения. У позиции их не показываем, они и так разобраны на доводы
+    if (e.type !== "pos" && x.msgs.length) {
+      const from = [...x.msgs].reverse(), theirs = from.map(i => T.msgs.get(i)).find(m => m && !m.mine) || null;
+      out.push(el("div", { class: "part" }, el("h2", null, "В чате", el("b", null, from.length)), ...from.slice(0, 5).map(i => {
+        const m = T.msgs.get(i);
+        return el("button", { class: "mini", type: "button", onclick: () => goTo(i) }, m ? [el("b", { class: "from", style: `--h:${hue(m.nick)}` }, m.mine ? "Вы" : m.nick), el("span", null, m.text)] : el("span", null, `Сообщение №${i}`));
+      })));
+      if (theirs && !T.closed) out.push(el("button", { class: "primary", type: "button", onclick: async () => { await goTo(theirs.id); setReply(theirs); } }, e.type === "prop" ? "Поддержать или возразить" : "Ответить"));
+    }
+    $("talkmapBody").replaceChildren(...out.filter(Boolean));
+  }
+
+  /** Нажали на вопрос сверху: раскрыть его целиком. */
+  function drawQuestion() {
+    $("qfull").replaceChildren(...[S.info.intro ? el("p", { class: "intro" }, S.info.intro) : null,
+      el("p", { class: "hint" }, `Вы здесь ${S.me.nick}. В чате ${people(T.map ? T.map.people : 0)}.`)].filter(Boolean));
   }
 
   // --- мысль летит из сообщения на карту ----------------------------------------------
 
-  function pulse(id, plus) {
-    const c = chip(id);
-    if (!c) return;
-    c.classList.add("got"); setTimeout(() => c.classList.remove("got"), 1500);
+  const mapTab = () => document.querySelector('#tabs [data-tab="talkmap"]');
+  const unseen = on => mapTab().classList.toggle("fresh", on);
+
+  function pulse(plus) {
+    const c = mapTab();
+    if (S.screen !== "talkmap") unseen(true);
+    c.classList.add("got"); setTimeout(() => c.classList.remove("got"), 1200);
     if (!plus) return;
     const p = el("i", { class: "plus" }, "+" + plus);
     c.append(p);
@@ -670,7 +839,8 @@ const Talk = (() => {
   }
 
   async function fly(items, before) {
-    const now = chipCounts(), grew = id => Math.max(0, (now[id] || 0) - (before[id] || 0));
+    if (!items.length) return;
+    const now = counts(), grew = id => Math.max(0, (now[id] || 0) - (before[id] || 0));
     const area = pane().getBoundingClientRect(), told = new Set();
     let shown = 0;
     // сообщения успевают встать на место после прокрутки
@@ -683,18 +853,15 @@ const Talk = (() => {
       if (!e) continue;
       const plus = told.has(e.chip) ? 0 : grew(e.chip);
       told.add(e.chip);
-      const r = n && n.querySelector(".bub").getBoundingClientRect();
-      if (best.get(mid) !== eid || calm() || shown >= 4 || !r || r.bottom < area.top + 20 || r.top > area.bottom - 20) { pulse(e.chip, plus); continue; }
+      const r = S.screen === "talk" && n && n.querySelector(".bub").getBoundingClientRect();
+      if (best.get(mid) !== eid || calm() || shown >= 4 || !r || r.bottom < area.top + 20 || r.top > area.bottom - 20) { pulse(plus); continue; }
       setTimeout(() => one(r, e, plus), 420 * shown++);
     }
   }
 
   function one(r, e, plus) {
-    const c = chip(e.chip);
-    if (!c || S.screen !== "talk") return;
-    const s = $("talkStrip");
-    s.scrollLeft = c.offsetLeft - (s.clientWidth - c.offsetWidth) / 2;
-    const t = c.getBoundingClientRect();
+    const t = mapTab().getBoundingClientRect();
+    if (S.screen !== "talk" || !t.width) { pulse(plus); return; }        // вкладки спрятаны за клавиатурой
     const g = el("div", { class: "thought", "aria-hidden": "true" }, e.text);
     document.body.append(g);
     const w = g.offsetWidth, h = g.offsetHeight;
@@ -705,9 +872,9 @@ const Talk = (() => {
       { opacity: 0, transform: at(x0, y0 + 8, .92) },
       { opacity: 1, transform: at(x0, y0 - 12, 1.03), offset: .16, easing: "linear" },
       { opacity: 1, transform: at(x0, y0 - 14, 1.03), offset: .56, easing: "cubic-bezier(.5,0,.3,1)" },
-      { opacity: .9, transform: at(x1, y1, .3), offset: .97 },
-      { opacity: 0, transform: at(x1, y1, .25) }], { duration: 2000, fill: "both" })
-      .finished.then(() => pulse(e.chip, plus)).catch(() => {}).finally(() => g.remove());
+      { opacity: .9, transform: at(x1, y1, .2), offset: .97 },
+      { opacity: 0, transform: at(x1, y1, .15) }], { duration: 2000, fill: "both" })
+      .finished.then(() => pulse(plus)).catch(() => {}).finally(() => g.remove());
   }
 
   function wire() {
@@ -723,12 +890,22 @@ const Talk = (() => {
     $("talkPart").onclick = replyPart;
     $("talkOlder").onclick = () => older().catch(e => toast(e.message));
     $("talkDown").onclick = toEnd;
-    $("talkAll").onclick = () => openMap();
+    document.querySelectorAll("#tabs button").forEach(b => { b.onclick = () => {
+      const x = b.dataset.tab, again = x === S.screen;
+      if (x === "talk") { if (again) toEnd(); else show("talk"); }
+      else if (x === "talkmap") { if (again) T.path = []; openMap(); }
+      else openMine();
+    }; });
+    $("qbtn").onclick = () => {
+      const open = $("qfull").hidden; if (open) drawQuestion();
+      $("qfull").hidden = !open; $("qbtn").setAttribute("aria-expanded", String(open));
+    };
+    $("ctx").onclick = e => { if (e.target === $("ctx")) closeMenu(); };
+    pane().addEventListener("scroll", closeMenu, { passive: true });
     $("firstLost").onclick = () => { $("firstInput").value = "Я пока не определился"; $("firstSend").onclick(); };
-    $("talkWaits").onclick = openWaits; $("mapWaits").onclick = openWaits;
     pane().addEventListener("scroll", () => { if (atEnd()) $("talkDown").hidden = true; }, { passive: true });
     autosize($("talkInput")); wireMic("talkMic", "talkInput");
   }
 
-  return { open, leave, wire, skipAi };
+  return { open, leave, away, returned, up, closeMenu, wire, skipAi };
 })();

@@ -81,6 +81,8 @@ class Board:
         for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
             x["signed"].setdefault(a["el_id"], set()).add(a["pid"])
         x["dropped"] = {(r["pid"], r["el_id"]) for r in await ddb._all("SELECT pid, el_id FROM d_chat_drop WHERE dialog_id=?", (did,))}
+        x["now"] = {r["pid"]: r["el_id"] for r in await ddb._all("SELECT pid, el_id FROM d_chat_stance WHERE dialog_id=?", (did,))}
+        x["shifts"] = await ddb._all("SELECT pid, msg_id, from_el, to_el FROM d_chat_shift WHERE dialog_id=? AND status='yes'", (did,))
         for c in await ddb._all("SELECT a, b FROM d_chat_clash WHERE dialog_id=? ORDER BY rowid", (did,)):
             x["clash"].setdefault(c["a"], []).append(c["b"])
             x["clash"].setdefault(c["b"], []).append(c["a"])
@@ -95,6 +97,7 @@ class Board:
     def of(cls, did: int, pid: str, base: dict, mine: int | None) -> "Board":
         b = cls()
         b.did, b.pid, b.mine, b.msgs = did, pid, mine, base.get("msgs")
+        b.now, b.shifts = base["now"], base["shifts"]
         b.els, b.links, b.signed, b.clash, b.dropped = base["els"], base["links"], base["signed"], base["clash"], base["dropped"]
         b.lost = bool(mine) and b.els.get(mine, {}).get("side") == "none"      # пока не определился
         return b
@@ -107,6 +110,18 @@ class Board:
 
     def people(self, eid: int) -> set:
         return {l["pid"] for l in self.links.get(eid, ()) if (l["pid"], eid) not in self.dropped} | self.signed.get(eid, set())
+
+    def holds(self, eid: int) -> set:
+        """Кто стоит за доводом сейчас: без тех, кто потом сам перешёл на другую сторону."""
+        lean = self.leaning(self.els[eid]) if self.els[eid]["type"] == "argument" else None
+        if not lean:
+            return self.people(eid)
+        q, sign = lean
+
+        def left(l) -> bool:
+            return (self.now.get(l["pid"]) == q) == (sign < 0) and any(
+                s["pid"] == l["pid"] and s["msg_id"] >= l["id"] and s["from_el" if sign > 0 else "to_el"] == q for s in self.shifts)
+        return {l["pid"] for l in self.links.get(eid, ()) if (l["pid"], eid) not in self.dropped and not left(l)} | self.signed.get(eid, set())
 
     def leaning(self, e: dict) -> tuple[int, int] | None:
         """За какую позицию (+1) или против какой (-1) в итоге говорит довод. Возражение доводу переворачивает знак."""
@@ -155,7 +170,9 @@ class Board:
 
     def source(self, eid: int) -> dict | None:
         """Живое чужое сообщение, где это сказано: отвечать человек будет его автору."""
-        return next((l for l in reversed(self.links.get(eid, ())) if l["pid"] != self.pid), None)
+        ls = [l for l in reversed(self.links.get(eid, ())) if l["pid"] != self.pid]
+        still = self.holds(eid) if ls and eid in self.els else ()
+        return next((l for l in ls if l["pid"] in still), ls[0] if ls else None)
 
     def answers(self, eid: int) -> list[str]:
         sides = ("about",) if self.els[eid]["type"] == "question" else OBJECTIONS
@@ -169,7 +186,7 @@ class Board:
         if e["type"] == "question":
             told = any(self.pid in self.people(a["id"]) for a in self.els.values() if a["parent_id"] == eid)
             return None if told else "question"
-        return "against" if e["side"] != "example" and self.opposes(e) and not self.answers(eid) else None
+        return "against" if e["side"] != "example" and self.opposes(e) and self.holds(eid) and not self.answers(eid) else None
 
     def moves(self, e: dict) -> list[int]:
         """Куда человек может перейти, если согласился с доводом целиком."""
@@ -200,7 +217,7 @@ async def candidates(b: Board) -> list[int]:
     """Доводы против позиции человека, на которые его сторона ещё не ответила. Сначала те, под которыми больше людей."""
     was = await _seen(b.did, b.pid)
     out = [i for i in b.els if i not in was and b.fits(i) == "against"]
-    return sorted(out, key=lambda i: (-len(b.people(i)), i))
+    return sorted(out, key=lambda i: (-len(b.holds(i)), i))
 
 
 async def clashes(b: Board) -> list[int]:
@@ -315,7 +332,7 @@ async def _view(b: Board, r: dict) -> dict | None:
             return None
     else:
         src = b.source(r["el_id"]) if e else None
-        if e and e["type"] == "argument" and (not b.opposes(e) or r["at_msg"] and not b.lost and not b.struck(e["id"])):
+        if e and e["type"] == "argument" and (not b.opposes(e) or not b.holds(e["id"]) or r["at_msg"] and not b.lost and not b.struck(e["id"])):
             return None
     if not src:
         return None
@@ -368,7 +385,7 @@ async def agree(did: int, pid: str, card: dict, to, drop: bool = False) -> bool:
 
 async def more(did: int, pid: str) -> dict:
     b = await Board.load(did, pid)
-    return {"undecided": b.lost, "more": [{"el": i, "text": b.els[i]["text"], "people": len(b.people(i)), "nick": b.source(i)["nick"]} for i in await candidates(b)]}
+    return {"undecided": b.lost, "more": [{"el": i, "text": b.els[i]["text"], "people": len(b.holds(i)), "nick": b.source(i)["nick"]} for i in await candidates(b)]}
 
 
 async def take(did: int, pid: str, el) -> dict | None:

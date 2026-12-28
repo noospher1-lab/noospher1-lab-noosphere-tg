@@ -279,23 +279,40 @@ async function onRecStop() {
 // --- навигация -------------------------------------------------------------------
 
 const ROOT = new Set(["home", "welcome", "talk", "offline"]);
-const SHEETS = new Set(["talkmap", "waits", "menu"]);       // выезжают поверх чата, чат под ними остаётся на месте
+const TABS = ["talk", "talkmap", "mine"];               // три вкладки чата: под ними живут те же данные, чат не перезагружается
+const SHEETS = new Set(["menu"]);                       // выезжают поверх вкладки
 const chatMode = () => !!S.info && S.info.mode === "chat";
 
 function show(name) {
   if (Rec.media) stopRec();
-  const inChat = x => x === "talk" || SHEETS.has(x), sheet = SHEETS.has(name);
-  if (inChat(S.screen) && !inChat(name)) Talk.leave();
-  document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name && !(sheet && s.id === "talk"); });
-  $("shade").hidden = !sheet; $("talk").inert = $("top").inert = sheet;
+  Talk.closeMenu();
+  const inChat = x => TABS.includes(x) || SHEETS.has(x), sheet = SHEETS.has(name), was = S.screen;
+  if (inChat(was) && !inChat(name)) Talk.leave();
+  if (was === "talk" && TABS.includes(name) && name !== "talk") Talk.away();
+  if (TABS.includes(name)) S.tab = name;
+  document.querySelectorAll(".screen").forEach(s => { s.hidden = s.id !== name && !(sheet && s.id === S.tab); });
+  $("shade").hidden = !sheet;
+  for (const x of [...TABS, "top", "qbar", "tabs"]) $(x).inert = sheet;
   S.screen = name;
-  $("top").hidden = !S.me;
+  const tabs = inChat(name);
+  $("qbar").hidden = $("tabs").hidden = !tabs; document.body.classList.toggle("tabbed", tabs);
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-current", b.dataset.tab === S.tab ? "page" : "false"));
+  $("top").hidden = !S.me || tabs;
   $("mapBtn").hidden = !S.me || name === "map" || S.info.mode === "chat" || !S.me.published.length;
-  $("menuBtn").hidden = !chatMode() || !inChat(name);
   const root = ROOT.has(name) || chatMode() && S.gate && (name === "chat" || name === "first" && !S.history.length);
   if (tg) { root ? tg.BackButton.hide() : tg.BackButton.show(); }
   const sc = $(name); if (sc && name !== "chat") sc.scrollTop = 0;
-  fit();
+  if (name === "talk" && was !== "talk") Talk.returned();
+  fit(); keyboard();
+}
+
+/** Клавиатура открыта — вкладки прячем: на маленьком экране место нужнее тексту. */
+function keyboard() {
+  const h = window.visualViewport ? visualViewport.height : innerHeight, w = innerWidth;
+  if (keyboard.w !== w) { keyboard.w = w; keyboard.h = h; }
+  keyboard.h = Math.max(keyboard.h, h);
+  const a = document.activeElement;
+  document.body.classList.toggle("typing", !!a && a.tagName === "TEXTAREA" && keyboard.h - h > 120);
 }
 
 /** Лист закрывается, если потянуть его вниз: за шапку всегда, за остальное — когда прокручен до начала. */
@@ -311,13 +328,15 @@ function pullDown(box) {
     if (dy < 0 && !own) { y0 = null; dy = 0; box.style.transform = ""; return; }
     if (dy > 8) { e.preventDefault(); box.style.transform = `translateY(${dy}px)`; }
   }, { passive: false });
-  const end = () => { const far = y0 !== null && dy > 110; y0 = null; box.style.transform = ""; if (far) show("talk"); };
+  const end = () => { const far = y0 !== null && dy > 110; y0 = null; box.style.transform = ""; if (far) show(S.tab || "talk"); };
   box.addEventListener("touchend", end); box.addEventListener("touchcancel", () => { dy = 0; end(); });
 }
 
 function back() {
   if (S.screen === "summary") show("chat");
-  else if (SHEETS.has(S.screen)) show("talk");
+  else if (Talk.closeMenu()) return;
+  else if (SHEETS.has(S.screen)) show(S.tab || "talk");
+  else if (TABS.includes(S.screen)) Talk.up();
   else if (chatMode() && S.me) Talk.open();
   else if (S.screen === "backup") { loadHome(); }
   else loadHome();
@@ -777,10 +796,10 @@ function wire() {
   $("openTalk").onclick = $("offlineAgain").onclick = Talk.open;
   $("menuBtn").onclick = () => show("menu"); $("menuAi").onclick = openChat;
   $("menuBackup").onclick = () => { $("backupCode").textContent = S.pass; show("backup"); };
-  $("shade").onclick = () => show("talk");
-  document.querySelectorAll(".sheetx").forEach(b => { b.onclick = () => show("talk"); });
+  $("shade").onclick = () => show(S.tab || "talk");
+  document.querySelectorAll(".sheetx").forEach(b => { b.onclick = () => show(S.tab || "talk"); });
   document.querySelectorAll(".sheet").forEach(pullDown);
-  addEventListener("keydown", e => { if (e.key === "Escape" && SHEETS.has(S.screen)) show("talk"); });
+  addEventListener("keydown", e => { if (e.key === "Escape" && (SHEETS.has(S.screen) || TABS.includes(S.screen) && S.screen !== "talk" || !$("ctx").hidden)) back(); });
   Talk.wire();
   $("showBackup").onclick = () => { $("backupCode").textContent = S.pass; show("backup"); };
   $("mapBtn").onclick = () => openMap(S.me.published[S.me.published.length - 1]);
@@ -817,8 +836,11 @@ function wire() {
   wireMic("chatMic", "chatInput"); wireMic("paraMic", "paraInput");
   wireMic("replyMic", "replyInput"); wireMic("fixMic", "fixInput");
   if (tg) tg.BackButton.onClick(back);
-  addEventListener("resize", fit);
-  if (tg && tg.onEvent) tg.onEvent("viewportChanged", fit);
+  const resized = () => { fit(); keyboard(); };
+  addEventListener("resize", resized);
+  if (window.visualViewport) visualViewport.addEventListener("resize", keyboard);
+  addEventListener("focusin", keyboard); addEventListener("focusout", () => setTimeout(keyboard, 60));
+  if (tg && tg.onEvent) tg.onEvent("viewportChanged", resized);
 }
 
 async function main() {
