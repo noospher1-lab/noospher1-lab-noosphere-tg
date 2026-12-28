@@ -142,7 +142,7 @@ def judge(step: dict, got: list[dict], known: dict, asked: bool, cards: set) -> 
     for e in left:
         if known.keys() & set(step["may"]) and e["id"] in [known.get(n) for n in step["may"]]:
             continue
-        if e["type"] == "position" or e["type"] in step["no"] or not step["want"]:
+        if e["type"] == "position" or e["type"] in step["no"] or not step["want"] and not (step["fix"] and e["side"] == "about"):       # поправил себя и заодно ответил — это верно
             notes.append("Лишнее: " + show(e))
     for e in got:
         if e["type"] == "question" and "?" not in e["text"]:

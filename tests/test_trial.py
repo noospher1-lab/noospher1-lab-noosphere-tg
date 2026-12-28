@@ -187,3 +187,11 @@ def test_growth_run_measures_price_and_survives_big_map(play, monkeypatch):
     assert not r["stop"] and len(r["points"]) == 60 and r["messages"] >= 75 and r["probes"][0]["map"] > 1000
     assert max(shown) < 160                 # карта в тысячу мыслей, а ИИ видит только близкое
     assert "Сколько стоила бы большая карта" in trial.page(json.loads(json.dumps(r)))
+
+
+def test_correcting_oneself_may_also_answer_the_question():
+    from app import trial
+    s = next(x for x in trial.SCRIPT if x["key"] == "c6")
+    e = {"id": 9, "type": "argument", "side": "about", "text": "Не обязательно", "parent_id": 5, "up": "Что делать?"}
+    assert trial.judge(s, [e], {}, False, set())[0] == "ok"
+    assert trial.judge(s, [dict(e, side="for")], {}, False, set())[0] == "bad"
