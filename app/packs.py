@@ -1,28 +1,66 @@
 """Наборы Noosphere в Телеграме: живые смайлики и стикеры. Заводит их бот, владелец — организатор."""
+import asyncio
 import json
+import re
 from pathlib import Path
 
 from .tg import TgError
 
 DIR = Path(__file__).parent / "packs"
-KINDS = [("sphere", "🌍"), ("smile", "🙂"), ("yes", "✅"), ("no", "❌"), ("ask", "❓"), ("turn", "🔄")]
+# (файл, обычный смайлик для подсказки в Телеграме, что значит в разговоре)
+MEAN = [
+    ("sphere", "🌍", "Ноосфера"), ("smile", "🙂", "по-доброму"), ("yes", "✅", "согласен"), ("no", "❌", "не согласен"),
+    ("ask", "❓", "вопрос"), ("turn", "🔄", "передумал"), ("half", "🌗", "отчасти согласен"), ("got", "💬", "понял тебя"),
+    ("up", "👍", "поддерживаю"), ("down", "👎", "не поддерживаю"), ("plus", "➕", "добавлю"), ("bang", "❗", "это важно"),
+    ("bulb", "💡", "дошло, есть идея"), ("dots", "💭", "думаю"), ("star", "⭐", "сильный довод"), ("target", "🎯", "в точку"),
+    ("bolt", "⚡", "резко"), ("fire", "🔥", "огонь"), ("heart", "❤", "от души"), ("deal", "🤝", "договорились"),
+    ("scales", "⚖", "взвешиваю"), ("search", "🔍", "чем докажешь"), ("link", "🔗", "это связано"), ("loop", "♾", "ходим по кругу"),
+    ("wait", "⏳", "дай время"), ("hand", "✋", "стоп"), ("eyes", "👀", "слежу"), ("off", "↗", "не по теме"),
+    ("laugh", "😂", "смешно"), ("wink", "😉", "с намёком"), ("joke", "😜", "шучу"), ("irony", "🙃", "с иронией"),
+    ("delight", "🤩", "в восторге"), ("love", "😍", "нравится"), ("cool", "😎", "уверен"), ("calm", "😌", "спокойно"),
+    ("oops", "😅", "неловко"), ("think", "🤔", "дай подумать"), ("doubt", "🤨", "сомневаюсь"), ("puzzled", "😕", "не понял"),
+    ("meh", "😐", "всё равно"), ("wow", "😮", "удивлён"), ("sad", "😔", "грустно"), ("cry", "😢", "больно"),
+    ("angry", "😠", "злюсь"), ("sleep", "😴", "скучно"),
+]
+KINDS = [(k, e) for k, e, _ in MEAN]
 # вид: (начало файлов, тип у Телеграма, начало ссылки, имя набора)
 SETS = {"emoji": ("e", "custom_emoji", "t.me/addemoji/", "noosphere_emoji_by_"),
         "stickers": ("s", "regular", "t.me/addstickers/", "noosphere_by_")}
 
 
-async def create(bot, owner: int, username: str, what: str) -> tuple[str, bool]:
-    """Возвращает ссылку и то, новый ли набор. Уже заведённый не трогает."""
+bare = lambda e: e.replace("\ufe0f", "")
+
+
+async def create(bot, owner: int, username: str, what: str) -> tuple[str, int]:
+    """Возвращает ссылку и сколько добавлено. Заведённый набор не пересоздаёт, а дополняет тем, чего в нём нет."""
     pre, kind, link, name = SETS[what]
     name += username
+    file = lambda k: (f"{k}.webm", (DIR / f"{pre}_{k}.webm").read_bytes(), "video/webm")
+    item = lambda k, e: {"sticker": f"attach://{k}", "format": "video", "emoji_list": [e]}
     try:
-        await bot.call("getStickerSet", name=name)
-        return link + name, False
+        have = {bare(s.get("emoji", "")) for s in (await bot.call("getStickerSet", name=name))["stickers"]}
     except TgError as e:
         if "STICKERSET_INVALID" not in e.description.upper():
             raise
-    files = {k: (f"{k}.webm", (DIR / f"{pre}_{k}.webm").read_bytes(), "video/webm") for k, _ in KINDS}
-    stickers = [{"sticker": f"attach://{k}", "format": "video", "emoji_list": [e]} for k, e in KINDS]
-    await bot.upload("createNewStickerSet", files, user_id=str(owner), name=name, title="Noosphere",
-                     sticker_type=kind, stickers=json.dumps(stickers, ensure_ascii=False))
-    return link + name, True
+        have = None
+    n = 0
+    if have is None:                # набор заводим с одного, остальные докладываем: обрыв на полпути не страшен
+        k, e = KINDS[0]
+        await bot.upload("createNewStickerSet", {k: file(k)}, user_id=str(owner), name=name, title="Noosphere",
+                         sticker_type=kind, stickers=json.dumps([item(k, e)], ensure_ascii=False))
+        have, n = {bare(e)}, 1
+    for k, e in KINDS:
+        if bare(e) in have:
+            continue
+        for left in (3, 2, 1, 0):
+            try:
+                await bot.upload("addStickerToSet", {k: file(k)}, user_id=str(owner), name=name,
+                                 sticker=json.dumps(item(k, e), ensure_ascii=False))
+                break
+            except TgError as err:  # Телеграм просит подождать — ждём и повторяем
+                m = re.search(r"retry after (\d+)", err.description, re.I)
+                if not m or not left or int(m[1]) > 120:
+                    raise
+                await asyncio.sleep(int(m[1]) + 1)
+        n += 1
+    return link + name, n

@@ -689,7 +689,7 @@ ADMIN_HELP = """Команды организатора:
 /trial 3 — рост карты: сотни выдуманных сообщений, как меняется цена. До $5, минут тридцать
 /trial 4 — только большая карта: цена при тысяче и пяти тысячах мыслей. Центов 80, минут десять
 /trial 1 sonnet или /trial 1 haiku — та же логика на модели подешевле
-/emoji — завести в Телеграме наборы Noosphere: живые смайлики и стикеры, прислать ссылки
+/emoji — завести в Телеграме наборы Noosphere: 46 живых смайликов и столько же стикеров, прислать ссылки; если наборы уже есть — добавить новые
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
 Ссылка для участников: t.me/{bot}?start=dN
@@ -757,16 +757,22 @@ async def _report(send, bot, chat_id, d, caption):
         await send(chat_id, "Выгрузка файлом недоступна.")
 
 
+_packs_on = False
+
+
 async def _packs(send, bot, chat_id, username):
     from . import packs
+    global _packs_on
     lines = []
     for what, title in (("emoji", "Смайлики (ставить их в сообщения может тот, у кого Telegram Premium)"),
                         ("stickers", "Стикеры (для всех)")):
         try:
-            link, _ = await packs.create(bot, chat_id, username, what)
-            lines.append(f"{title}:\n{link}")
+            link, n = await packs.create(bot, chat_id, username, what)
+            lines.append(f"{title}, добавлено {n}:\n{link}")
         except Exception as e:
             lines.append(f"{title}: не вышло. Телеграм ответил: {_esc(str(e) or type(e).__name__)}")
+    _packs_on = False
+    lines.append("Что значат: " + ", ".join(f"{e} {m}" for _, e, m in packs.MEAN) + ".")
     await send(chat_id, "\n\n".join(lines))
 
 
@@ -875,7 +881,11 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
             t = asyncio.create_task(_trial(send, bot, chat_id, int(arg[:1] or 1), arg[2:]))
             _bg.add(t); t.add_done_callback(_bg.discard)
     elif cmd == "emoji":
-        await send(chat_id, "Завожу наборы, это до минуты.")
+        global _packs_on
+        if _packs_on:
+            return await send(chat_id, "Уже завожу, ссылки придут сюда.")
+        _packs_on = True
+        await send(chat_id, "Завожу наборы, это несколько минут. Ссылки пришлю сюда.")
         t = asyncio.create_task(_packs(send, bot, chat_id, me["username"]))
         _bg.add(t); t.add_done_callback(_bg.discard)
     elif cmd == "voicetest":

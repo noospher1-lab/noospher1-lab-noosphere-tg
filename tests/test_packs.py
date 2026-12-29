@@ -5,13 +5,19 @@ from app import packs
 from app.tg import Bot, TgError
 
 
-def _bot(have=False, fail=None):
-    seen = []
+def _bot(have=None, fail=None, slow=False):
+    """Телеграм понарошку: помнит, что в наборе уже есть."""
+    seen, st = [], {"have": have, "slow": slow}
     def handler(req):
         m = req.url.path.rsplit("/", 1)[1]
-        seen.append((m, req.read()))
-        if m == "getStickerSet" and not have:
-            return httpx.Response(400, json={"ok": False, "error_code": 400, "description": fail or "Bad Request: STICKERSET_INVALID"})
+        body = req.read(); seen.append((m, body))
+        if m == "getStickerSet":
+            if st["have"] is None or fail:
+                return httpx.Response(400, json={"ok": False, "error_code": 400, "description": fail or "Bad Request: STICKERSET_INVALID"})
+            return httpx.Response(200, json={"ok": True, "result": {"stickers": [{"emoji": e} for e in st["have"]]}})
+        if m == "addStickerToSet" and st["slow"]:
+            st["slow"] = False
+            return httpx.Response(429, json={"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 0"})
         return httpx.Response(200, json={"ok": True, "result": True})
     b = Bot("1:x"); b._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return b, seen
@@ -19,19 +25,26 @@ def _bot(have=False, fail=None):
 
 def test_new_set():
     for what, kind in (("emoji", b"custom_emoji"), ("stickers", b"regular")):
-        b, seen = _bot()
-        link, new = asyncio.run(packs.create(b, 7, "NooBot", what))
-        assert new and link.endswith("_by_NooBot")
-        m, body = seen[-1]
-        assert m == "createNewStickerSet" and kind in body and body.count(b"video/webm") == 6
-        for k, _ in packs.KINDS:
-            assert f"attach://{k}".encode() in body and f'name="{k}"'.encode() in body
+        b, seen = _bot(slow=True)
+        link, n = asyncio.run(packs.create(b, 7, "NooBot", what))
+        assert n == len(packs.KINDS) and link.endswith("_by_NooBot")
+        assert seen[1][0] == "createNewStickerSet" and kind in seen[1][1]
+        adds = [x for m, x in seen if m == "addStickerToSet"]
+        assert len(adds) == n            # один повтор после «подождите» и без первого, он ушёл при создании
+        for k, _ in packs.KINDS[1:]:
+            assert any(f"attach://{k}\"".encode() in x and f'name="{k}"'.encode() in x for x in adds), k
 
 
-def test_repeat_keeps_set():
-    b, seen = _bot(have=True)
-    assert asyncio.run(packs.create(b, 7, "NooBot", "emoji"))[1] is False
-    assert [m for m, _ in seen] == ["getStickerSet"]
+def test_repeat_adds_only_missing():
+    first = [e for _, e in packs.KINDS[:6]]
+    b, seen = _bot(have=first)
+    assert asyncio.run(packs.create(b, 7, "NooBot", "emoji"))[1] == len(packs.KINDS) - 6
+    b, seen = _bot(have=[e + "\ufe0f" for _, e in packs.KINDS])
+    assert asyncio.run(packs.create(b, 7, "NooBot", "emoji"))[1] == 0 and len(seen) == 1
+
+
+def test_every_kind_is_different():
+    assert len({packs.bare(e) for _, e in packs.KINDS}) == len({k for k, _ in packs.KINDS}) == len(packs.MEAN) <= 120
 
 
 def test_other_error_is_not_hidden():

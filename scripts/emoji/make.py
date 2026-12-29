@@ -1,5 +1,6 @@
 """Смайлики и стикеры Noosphere: та же планета, что на сайте, круг ровно за три секунды."""
 import numpy as np, cv2, subprocess, os, sys
+from marks import Pen,draw
 W="/home/claude/noospher1-lab/noosphere-web/"; N=90; FPS=30; TAU=2*np.pi
 from PIL import Image
 day=np.asarray(Image.open(W+"earth-day.webp").convert("RGB"),np.float32)/255; data=np.asarray(Image.open(W+"earth-data.webp").convert("L"),np.float32)/255
@@ -47,6 +48,8 @@ def orbit(front,back,w,f,emo,thin=1.):
 def mark(kind,S,R,f):
     """Знак поверх планеты: рисуем вчетверо крупнее, потом уменьшаем. Возвращает маску 0..1 и цвет."""
     if kind=="sphere": return None
+    pen=Pen(S,R)
+    if draw(kind,pen,f/N): return pen.out()
     Q=4 if S<=200 else 2; M=np.zeros((S*Q,S*Q),np.uint8); c=S*Q/2; u=R*Q; t=f/N; A=cv2.LINE_AA
     P=lambda x,y:(int(round(c+x*u)),int(round(c+y*u))); th=lambda k:max(1,int(round(k*u)))
     pulse=1+.05*np.sin(TAU*t*2); col=(1.,.97,.88)
@@ -80,28 +83,30 @@ def frame(w,f,kind,emo):
     fa=np.clip(front.max(2,keepdims=True),0,1); pm=np.minimum(front,1)+pm*(1-fa); a=fa+a*(1-fa)
     pm=np.minimum(pm,a); rgb=np.where(a>.003,pm/np.maximum(a,.003),0)
     return (np.clip(np.concatenate([rgb,a],2),0,1)*255+.5).astype(np.uint8)
-KINDS=["sphere","smile","yes","no","ask","turn"]
+KINDS="sphere smile yes no ask turn half got up down plus bang bulb dots star target bolt fire heart deal scales search link loop wait hand eyes off laugh wink joke irony delight love cool calm oops think doubt puzzled meh wow sad cry angry sleep".split()
 def make(kind,S,out,limit,emo):
     k=2 if S<200 else 1; w=world(S*k,S*k*(.385 if emo else .355),1.7 if emo else 1.15)
     raw=b"".join((cv2.resize(fr,(S,S),interpolation=cv2.INTER_AREA) if k>1 else fr).tobytes() for fr in (frame(w,f,kind,emo) for f in range(N)))
-    for br in ([150,120,95,75,60] if S<200 else [640,540,450,370,300]):
+    for br in ([100,85,70,55] if S<200 else [480,420,350,290]):
         for ps in (1,2):
-            subprocess.run(["ffmpeg","-y","-loglevel","error","-f","rawvideo","-pix_fmt","rgba","-s",f"{S}x{S}","-r",str(FPS),"-i","-","-c:v","libvpx-vp9","-pix_fmt","yuva420p","-b:v",f"{br}k","-pass",str(ps),"-passlogfile","/tmp/vp"+kind+str(S),"-auto-alt-ref","0","-an","-t","3",out],input=raw,check=True)
+            subprocess.run(["ffmpeg","-y","-loglevel","error","-f","rawvideo","-pix_fmt","rgba","-s",f"{S}x{S}","-r",str(FPS),"-i","-","-c:v","libvpx-vp9","-pix_fmt","yuva420p","-b:v",f"{br}k","-pass",str(ps),"-passlogfile","/tmp/vp"+kind+str(S)+str(emo),"-auto-alt-ref","0","-an","-t","3",out],input=raw,check=True)
         if os.path.getsize(out)<=limit: break
     print(kind,S,os.path.getsize(out)//1024,"KB",br)
 if __name__=="__main__":
     os.makedirs("o",exist_ok=True)
     if sys.argv[1]=="test":
-        rows=[]
-        for S,emo in ((256,False),(100,True)):
-            w=world(S*2,S*2*(.385 if emo else .355),1.7 if emo else 1.15)
-            ims=[cv2.resize(frame(w,f,k,emo),(S,S),interpolation=cv2.INTER_AREA) for k,f in zip(KINDS,(0,20,40,55,70,30))]
-            for bg in ((24,34,45),(255,255,255)):
-                for z in ((S,) if S>100 else (100,28)):
-                    r=np.full((max(z,30)+8,6*264,3),bg,np.uint8)
-                    for i,im in enumerate(ims):
-                        q=cv2.resize(im,(z,z),interpolation=cv2.INTER_AREA).astype(np.float32); a=q[...,3:]/255; r[4:4+z,i*264+4:i*264+4+z]=(q[...,:3]*a+np.float32(bg)*(1-a)).astype(np.uint8)
-                    rows.append(r)
-        Image.fromarray(np.vstack(rows)).save("test.png")
+        rows=[]; C=8
+        w=world(300,300*.385,1.7)
+        for bg in ((24,34,45),(255,255,255)):
+            for r0 in range(0,len(KINDS),C):
+                r=np.full((190,C*190,3),bg,np.uint8)
+                for i,k in enumerate(KINDS[r0:r0+C]):
+                    im=frame(w,int(sys.argv[2]),k,True)
+                    for z,x,y in ((150,2,2),(28,155,120)):
+                        q=cv2.resize(im,(z,z),interpolation=cv2.INTER_AREA).astype(np.float32); a=q[...,3:]/255; X=i*190+x; r[y:y+z,X:X+z]=(q[...,:3]*a+np.float32(bg)*(1-a)).astype(np.uint8)
+                rows.append(r)
+        Image.fromarray(np.vstack(rows)).save(sys.argv[3])
     else:
-        for kd in KINDS: make(kd,100,f"o/e_{kd}.webm",62*1024,True); make(kd,512,f"o/s_{kd}.webm",250*1024,False)
+        from multiprocessing import Pool
+        todo=[(k,S,f"o/{p}_{k}.webm",l*1024,e) for k in KINDS for p,S,l,e in (("e",100,62,True),("s",512,250,False)) if not os.path.exists(f"o/{p}_{k}.webm")]
+        with Pool(os.cpu_count()) as pool: pool.starmap(make,todo,chunksize=1)
