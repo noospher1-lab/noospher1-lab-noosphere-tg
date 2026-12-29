@@ -689,6 +689,7 @@ ADMIN_HELP = """Команды организатора:
 /trial 3 — рост карты: сотни выдуманных сообщений, как меняется цена. До $5, минут тридцать
 /trial 4 — только большая карта: цена при тысяче и пяти тысячах мыслей. Центов 80, минут десять
 /trial 1 sonnet или /trial 1 haiku — та же логика на модели подешевле
+/emoji — завести в Телеграме наборы Noosphere: живые смайлики и стикеры, прислать ссылки
 /voicetest — проверить, распознаёт ли телефон речь сам
 /group — подключить карту к группе
 Ссылка для участников: t.me/{bot}?start=dN
@@ -730,7 +731,7 @@ async def handle_private(msg: dict, bot, me: dict, send) -> bool:
     head, _, arg = text.partition(" ")
     cmd = head[1:].split("@")[0].lower()
     arg = arg.strip()
-    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "show", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "interop", "dhelp", "voicetest", "checkup", "trial"):
+    if cmd not in ("new", "open", "invites", "access", "mode", "hide", "show", "intro", "round", "finish", "dialogs", "export", "report", "resort", "speed", "interop", "dhelp", "voicetest", "checkup", "trial", "emoji"):
         return False
     try:
         await _admin(cmd, arg, chat_id, bot, me, send)
@@ -754,6 +755,19 @@ async def _report(send, bot, chat_id, d, caption):
         await bot.send_document(chat_id, f"report-{d['id']}.html", page, caption=caption, mime="text/html")
     else:
         await send(chat_id, "Выгрузка файлом недоступна.")
+
+
+async def _packs(send, bot, chat_id, username):
+    from . import packs
+    lines = []
+    for what, title in (("emoji", "Смайлики (ставить их в сообщения может тот, у кого Telegram Premium)"),
+                        ("stickers", "Стикеры (для всех)")):
+        try:
+            link, _ = await packs.create(bot, chat_id, username, what)
+            lines.append(f"{title}:\n{link}")
+        except Exception as e:
+            lines.append(f"{title}: не вышло. Телеграм ответил: {_esc(str(e) or type(e).__name__)}")
+    await send(chat_id, "\n\n".join(lines))
 
 
 async def _checkup(send, chat_id):
@@ -860,6 +874,10 @@ async def _admin(cmd: str, arg: str, chat_id: int, bot, me: dict, send):
             await send(chat_id, f"Запустил прогон {arg or 1}. Это минут {'тридцать' if arg == '3' else 'пять'}, отчёт придёт сюда. Живой чат работает как обычно, бота пока не перезапускайте.")
             t = asyncio.create_task(_trial(send, bot, chat_id, int(arg[:1] or 1), arg[2:]))
             _bg.add(t); t.add_done_callback(_bg.discard)
+    elif cmd == "emoji":
+        await send(chat_id, "Завожу наборы, это до минуты.")
+        t = asyncio.create_task(_packs(send, bot, chat_id, me["username"]))
+        _bg.add(t); t.add_done_callback(_bg.discard)
     elif cmd == "voicetest":
         await send(chat_id, "Проверка: распознаёт ли ваш телефон речь сам, без сервера. Модель весит от 80 до 760 МБ, откройте по Wi-Fi.",
                    markup={"inline_keyboard": [[{"text": "Проверить голос", "web_app": {"url": f"{config.PUBLIC_URL}/voicetest"}}]]})

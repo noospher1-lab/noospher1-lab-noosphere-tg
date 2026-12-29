@@ -32,5 +32,13 @@ class Bot:
             raise TgError(out.get("description", "unknown error"), out.get("error_code"))
         return out["result"]
 
+    async def upload(self, method: str, files: dict, **data):
+        """Вызов с несколькими файлами: files — имя поля → (имя файла, байты, тип)."""
+        r = await self._client.post(self._base + method, data=data, files=files, timeout=180.0)
+        out = r.json()
+        if not out.get("ok"):
+            raise TgError(out.get("description", "unknown error"), out.get("error_code"))
+        return out["result"]
+
     async def close(self):
         await self._client.aclose()
