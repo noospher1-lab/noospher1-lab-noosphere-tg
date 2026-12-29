@@ -34,6 +34,8 @@ def oracle(broken=()):
                     side = (w.get("sides") or ("against",))[0]
                     kind = {"about": "question", "false": "argument", "offpoint": "argument", "doubt": "argument"}.get(side) or ("position" if to in ("да", "нет") else "proposal")
                     places.append({"new": "argument", kind: ref, "side": side, "text": name})
+            if s["where"] == "или":
+                places.append({"element": ids["да"], "sure": False, "text": "Да, хочу решать за детей"})
             if s["fix"] in ids:
                 places.append({"new": "fix", "element": ids[s["fix"]], "text": s["fix"] + " необязательно"})
             out.append({"id": m["id"], "places": places})

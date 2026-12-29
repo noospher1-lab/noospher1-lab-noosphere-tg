@@ -790,6 +790,47 @@ async def why(dialog_id: int, request: Request, x_pass: str | None = Header(None
     return {"ok": True}
 
 
+@router.post("/api/d/{dialog_id}/chat/guess")
+async def guess(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """Бот не уверен и спросил. read — yes: верно ли поняли мысль. where — to: номер позиции, "own" — своя, как написал,
+    "undecided" — пока не определился, null — пропустить."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b, pid = await dialog._body(request), p["pid"]
+    async with _locks.setdefault(dialog_id, asyncio.Lock()):       # не под руку ИИ, который сейчас раскладывает
+        g = await stance.guess(dialog_id, pid, b.get("id"))
+        if not g or g["status"] != "ask" or g["id"] not in [x["id"] for x in (await stance.asks(dialog_id, pid)).values()]:
+            raise HTTPException(409, "Этот вопрос уже неактуален.")
+        if g["kind"] == "read":
+            if not isinstance(b.get("yes"), bool):
+                raise HTTPException(400, "Ответьте «да» или «нет».")
+            await stance.confirm_read(g, b["yes"])
+            if b["yes"]:
+                await cards.replied(dialog_id, await ddb._one("SELECT * FROM d_chat WHERE id=?", (g["msg_id"],)))
+            to = b["yes"]
+        else:
+            to = b.get("to")
+            if to == "own" and g["own"]:
+                same = await ddb._one("SELECT id FROM d_chat_els WHERE dialog_id=? AND type='position' AND active=1 AND text=?", (dialog_id, g["own"]))
+                n = await ddb._one("SELECT COUNT(*) AS n FROM d_chat_els WHERE dialog_id=? AND type='position' AND active=1", (dialog_id,))
+                if not same and n["n"] >= MAX_POSITIONS:
+                    raise HTTPException(409, "Позиций на карте уже слишком много. Выберите самую близкую.")
+                to = same["id"] if same else await ddb._run("INSERT INTO d_chat_els (dialog_id, type, text) VALUES (?,'position',?)", (dialog_id, g["own"]))
+                await stance.follow_own(g, to)
+            elif to == "undecided":
+                none = await ddb._one("SELECT id FROM d_chat_els WHERE dialog_id=? AND type='position' AND side='none' AND active=1", (dialog_id,))
+                to = none["id"] if none else await ddb._run("INSERT INTO d_chat_els (dialog_id, type, side, text) VALUES (?,'position','none',?)", (dialog_id, UNDECIDED))
+            elif to is not None and not (type(to) is int and await ddb._one(
+                    "SELECT 1 FROM d_chat_els WHERE id=? AND dialog_id=? AND type='position' AND active=1", (to, dialog_id))):
+                raise HTTPException(400, "Выберите позицию.")
+            await stance.choose(g, to)
+        await journal.event(dialog_id, pid, "guess", what=g["kind"], msg=g["msg_id"], el=g["el_id"], to=to)      # как часто бот угадывал
+    if not await stance.asks(dialog_id, pid):
+        await cards.on_open(dialog_id, pid)
+    bump(dialog_id)
+    return {"ok": True}
+
+
 async def _off_map(mid: int, state: str):
     await ddb._run("DELETE FROM d_chat_links WHERE msg_id=?", (mid,))
     await ddb._run("UPDATE d_chat SET state=? WHERE id=?", (state, mid))
@@ -913,7 +954,8 @@ async def _orphans(did: int, mids: list[int]) -> set[int]:
         "UNION SELECT to_el FROM d_chat_shift WHERE dialog_id=? UNION SELECT convinced FROM d_chat_shift WHERE dialog_id=? "
         "UNION SELECT el_id FROM d_chat_drop WHERE dialog_id=? UNION SELECT by_el FROM d_chat_drop WHERE dialog_id=? "
         "UNION SELECT old_el FROM d_chat_swap WHERE dialog_id=? UNION SELECT new_el FROM d_chat_swap WHERE dialog_id=? "
-        "UNION SELECT o.el_id FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id WHERE m.dialog_id=?", (did, *mids) + (did,) * 11)}
+        "UNION SELECT el_id FROM d_chat_guess WHERE dialog_id=? AND status='ask' AND el_id IS NOT NULL "
+        "UNION SELECT o.el_id FROM d_chat_off o JOIN d_chat m ON m.id=o.msg_id WHERE m.dialog_id=?", (did, *mids) + (did,) * 12)}
     up = {e["id"]: e["parent_id"] for e in await ddb._all("SELECT id, parent_id FROM d_chat_els WHERE dialog_id=? AND active=1", (did,))}
     for i in list(keep):
         while up.get(i) and up[i] not in keep:
@@ -1096,7 +1138,9 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
             picks[it["id"]] = [x for x in it["clashes"] if isinstance(x, dict)][:3] if isinstance(it.get("clashes"), list) else []
             asks[it["id"]] = it.get("question")
     for m in new:
-        got, saying, better = [], m["text"], []
+        got, saying, better, near, doubt = [], m["text"], [], None, None
+        st = await stance.of(did, m["pid"])
+        free = not again and not m["keep"] and (not st or await stance.undecided(st["el_id"]))        # позиции ещё нет: сомнение разрешит сам человек
         for x in places.get(m["id"], []):
             eid, kind = None, x.get("new")
             if kind is None:
@@ -1135,6 +1179,13 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
                     refs[x["ref"]] = eid
                 if m["keep"] and els[eid]["type"] == "position":
                     continue        # автор сказал, что позицию не менял
+                if x.get("sure") is False and els[eid]["type"] == "position" and els[eid]["side"] != "none" and free:
+                    own = guard.clean(" ".join(str(x.get("text") or "").split()), saying)[:160] if kind is None else ""
+                    near = near or (eid, "" if own.lower() == els[eid]["text"].lower() else own)
+                    continue
+                if x.get("sure") is False and els[eid]["type"] != "position" and not again and doubt is None and eid not in got:
+                    doubt = eid
+                    continue
                 if eid not in got:
                     got.append(eid)
         # пока модель думала, сообщение могли скрыть или снять с карты
@@ -1148,8 +1199,10 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
             if not again:
                 await cards.keep(did, m["pid"], eid)       # отказывался, а теперь сам говорит это снова
         await ddb._run("UPDATE d_chat SET state=? WHERE id=?", ("linked" if got else "ignored", m["id"]))
-        if got and not m["keep"] and not (again and await stance.of(did, m["pid"])):
-            await stance.take(did, m["pid"], m["id"])
+        if doubt and doubt not in got and doubt not in off:
+            await stance.unsure_read(did, m["pid"], m["id"], doubt)
+        if (got or near) and not m["keep"] and not (again and st):
+            await stance.take(did, m["pid"], m["id"], near)
         if got and not again:
             done.append(m)
         for eid, words in [] if again else better[:1]:

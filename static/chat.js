@@ -660,7 +660,7 @@ const Talk = (() => {
   /** Вопрос хранится целиком: перерисовка чата не должна стирать начатый ответ. */
   function askPanel(a) {
     const key = a.id + a.stage;
-    if (!T.panels.has(key)) T.panels.set(key, a.stage === "ask" ? askMoved(a) : askWhy(a, key));
+    if (!T.panels.has(key)) T.panels.set(key, a.stage === "ask" ? askMoved(a) : a.stage === "where" ? askWhere(a) : a.stage === "read" ? askRead(a) : askWhy(a, key));
     return T.panels.get(key);
   }
 
@@ -685,6 +685,39 @@ const Talk = (() => {
         el("button", { class: "primary", type: "button", onclick: () => go(true) }, "Да, передумал(а)"),
         el("button", { class: "secondary", type: "button", onclick: () => go(false) }, "Нет, позиция прежняя")),
       el("p", { class: "only" }, "Этот вопрос видите только вы. Пока вы не ответили, позиция прежняя."));
+    return box;
+  }
+
+  /** Бот не решает за человека, где он стоит: спрашивает. */
+  function askWhere(a) {
+    const box = el("div", { class: "ask" }), name = id => T.names.has(id) ? short(id) : a.to;
+    const go = to => answerAsk("/chat/guess", { id: a.id, to }, box);
+    const b = (cls, text, fn) => el("button", { class: cls, type: "button", onclick: fn }, text);
+    const all = () => [...(T.map ? T.map.positions : [])].filter(p => !p.undecided && p.id !== a.to_id).sort((x, y) => y.people - x.people).map(p => b("secondary", p.text, () => go(p.id)));
+    const rest = () => [b("secondary", "Пока не определился", () => go("undecided")), b("secondary", "Пропустить", () => go(null))];
+    const acts = el("div", { class: "acts" });
+    if (a.to_id) {
+      box.append(el("b", null, "Это ваша позиция?"), el("p", null, `«${a.own ? a.to : name(a.to_id)}»`));
+      if (a.own) box.append(el("p", { class: "only" }, "Похоже на ваши слова, но мы не уверены, что это одно и то же."));
+      acts.append(b("primary", "Да, это моя позиция", () => go(a.to_id)));
+      if (a.own) acts.append(b("secondary", `Нет, моя: «${a.own}»`, () => go("own")));
+      acts.append(b("secondary", a.own ? "Ни та, ни другая" : "Нет, другая", () => { box.querySelectorAll(":scope > p:not(:last-child)").forEach(p => p.remove()); box.firstChild.textContent = "Какая у вас позиция?"; acts.replaceChildren(...all(), ...rest()); }), b("secondary", "Пропустить", () => go(null)));
+    } else {
+      box.append(el("b", null, "Какая у вас позиция?"), el("p", null, "Вашу мысль мы записали, а что вы сами отвечаете на вопрос, из неё не понять."));
+      acts.append(...all(), ...rest());
+    }
+    box.append(acts, el("p", { class: "only" }, "Этот вопрос видите только вы. Пока вы не ответили, ни в чьих сторонниках вас нет."));
+    return box;
+  }
+
+  function askRead(a) {
+    const box = el("div", { class: "ask" });
+    const go = async yes => { if (await answerAsk("/chat/guess", { id: a.id, yes }, box) && !yes) toast("На карту не поставили. Можно написать это другими словами.", 5000); };
+    const kind = KIND[a.side] || (a.type === "question" ? "Вопрос" : a.type === "proposal" ? "Предложение" : "Мысль");
+    box.append(el("b", null, "Мы верно вас поняли?"), el("p", null, `${kind}: «${a.to}»`), ...(a.up ? [el("p", { class: "only" }, `К мысли: «${cut(a.up, 80)}»`)] : []),
+      el("div", { class: "acts" }, el("button", { class: "primary", type: "button", onclick: () => go(true) }, "Да, верно"),
+        el("button", { class: "secondary", type: "button", onclick: () => go(false) }, "Нет, не так")),
+      el("p", { class: "only" }, "Этот вопрос видите только вы. Пока вы не ответили, этой мысли на карте нет."));
     return box;
   }
 
@@ -1055,7 +1088,7 @@ const Talk = (() => {
         [blank("Предложений пока нет", "Напишите в чат, что стоило бы сделать. Предложение появится здесь.")]));
       return;
     }
-    const ps = [...m.positions].sort((a, b) => a.undecided - b.undecided || b.people - a.people || a.id - b.id), top = Math.max(1, m.people);
+    const ps = [...m.positions].sort((a, b) => a.undecided - b.undecided || b.people - a.people || a.id - b.id), top = Math.max(1, m.people), quiet = m.people - ps.reduce((n, p) => n + p.people, 0);
     body.replaceChildren(...(ps.length ? [
       ...ps.map(p => {
         const nm = T.names.get(p.id);
@@ -1065,7 +1098,7 @@ const Talk = (() => {
           el("div", { class: "bar" }, el("i", { style: `width:${p.people / top * 100}%;background:var(--btn)` })),
           el("span", { class: "meta" }, [p.undecided ? null : tally(p), ...moves(p)].filter(Boolean).join(" · ")));
       }),
-      el("p", { class: "hint foot" }, `В чате ${people(m.people)}. ` + (m.moved ? `${plural(m.moved, "Передумал", "Передумали", "Передумали")}: ${m.moved}. ` : "") + "Мысли раскладывает ИИ и может ошибиться. Если вас поняли не так, нажмите на своё сообщение в чате и выберите «Изменить».")] :
+      el("p", { class: "hint foot" }, `В чате ${people(m.people)}. ` + (m.moved ? `${plural(m.moved, "Передумал", "Передумали", "Передумали")}: ${m.moved}. ` : "") + (quiet > 0 ? `Позицию не назвали: ${quiet}. ` : "") + "Мысли раскладывает ИИ и может ошибиться. Если вас поняли не так, нажмите на своё сообщение в чате и выберите «Изменить».")] :
       [blank("Карта пока пустая", "Она растёт сама, когда люди пишут в чат.")]));
   }
 

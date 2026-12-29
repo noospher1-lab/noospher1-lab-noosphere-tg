@@ -163,8 +163,11 @@ async def play(budget: float = BUDGET, single: int = SINGLE, batches: int = BATC
             stop, grown = f"{e}", await ideas()
         r = await st.result(title, [], 0, stop)
         texts = await ddb._all("SELECT DISTINCT e.id, e.type, e.side, e.parent_id, e.text FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id WHERE e.active=1 AND e.type<>'position'", ())
-        r.update(growth=True, points=points, packs=packs, probes=probes, lost=lost, smart=smart, ideas=grown, messages=len(chat), usd=await total(),
+        r.update(growth=True, points=points, packs=packs, probes=probes, lost=lost, smart=smart, ideas=await ideas() if probes else grown, messages=len(chat), usd=await total(),
                  tree=await tree(st), twins=await twins([dict(x) for x in texts]), sample=[t for _, _, t in chat[:: max(1, len(chat) // 25)]][:25],
+                 silent=(await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat m WHERE NOT EXISTS (SELECT 1 FROM d_chat_stance s WHERE s.pid=m.pid)", ()))["n"],
+                 asked=(await ddb._one("SELECT COUNT(DISTINCT pid) AS n FROM d_chat_guess WHERE status='ask' AND kind='where'", ()))["n"],
+                 doubts=(await ddb._one("SELECT COUNT(*) AS n FROM d_chat_guess WHERE kind='read'", ()))["n"],
                  kinds={x["type"]: x["n"] for x in await ddb._all("SELECT type, COUNT(DISTINCT e.id) AS n FROM d_chat_els e JOIN d_chat_links l ON l.el_id=e.id WHERE e.active=1 GROUP BY type", ())})
         return r
 
@@ -238,6 +241,7 @@ def page(r: dict) -> str:
     return (f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{h(r["title"])}</title><style>{CSS}</style></head><body>'
             f'<h1>{h(r["title"])}</h1><p>{r["messages"]} сообщений, на карте {r["ideas"]} мыслей: {h(", ".join(f"{word[k]} {n}" for k, n in r["kinds"].items() if k in word))}. Потрачено ${r["usd"]:.2f}, {r["sec"] / 60:.0f} мин.</p>'
             f'<p class="hint">{time.strftime("%d.%m.%Y %H:%M")}. Люди и реплики выдуманы, живое обсуждение не затронуто. Не прошли проверку и не вышли: {r["lost"]}.' + (f' Остановлен раньше: {h(r["stop"])}.' if r["stop"] else "") + "</p>" +
+            f'<p>Позицию не назвали: {r["silent"]} чел., бот спросил об этом {r["asked"]}. Переспросил, верно ли понял мысль: {r["doubts"]}. Выдуманные люди на вопросы не отвечают, поэтому в сторонниках их нет.</p>' +
             ("" if r["smart"] else '<p class="bad">Модель смысла на этом компьютере не загрузилась: ИИ каждый раз видит всю карту, и цена растёт вместе с ней.</p>') +
             "<h2>Цена одного сообщения</h2>" + draw + _table(["Сообщения", "Мыслей на карте", "Центов за сообщение", "Знаков карты видел ИИ", "Секунд"], rows, {1, 2, 3, 4}) +
             ("<h2>Раздутая карта</h2>" + _table(["Мыслей на карте", "Центов за сообщение", "Знаков карты видел ИИ", "Секунд у ИИ", "Секунд всего"],
