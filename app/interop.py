@@ -15,7 +15,7 @@
 
 import uuid
 
-from . import chat, config, dialog_db as ddb
+from . import chat, config, dialog_db as ddb, react
 
 DELIB, NOO = "http://deliberation.org/ontology#", "https://noosphere.live/ns/deliberation#"
 SCHEMA = "metagov/ontology@2026-01-26"
@@ -31,7 +31,7 @@ CONTEXT = {
     "expressedBy": {"@id": NOO + "expressedBy", "@type": "@id", "@container": "@set"},
     "supporters": NOO + "supporters", "movedFrom": {"@id": NOO + "movedFrom", "@container": "@set"}, "count": NOO + "count",
     "position": {"@id": NOO + "position", "@type": "@id"}, "undecided": NOO + "undecided", "priorWording": NOO + "priorWording", "firstAnswer": NOO + "firstAnswer",
-    "generator": NOO + "generator", "schemaVersion": NOO + "schemaVersion", "graph": "@graph",
+    "generator": NOO + "generator", "schemaVersion": NOO + "schemaVersion", "tone": NOO + "tone", "reactions": {"@id": NOO + "reactions", "@container": "@index"}, "graph": "@graph",
 }
 ROLE = {"position": "Belief", "question": "Question", "proposal": "Proposal"}
 SIDE = {"for": "Evidence", "example": "Evidence", "problem": "Evidence", "about": "Belief", "if": "Belief",
@@ -82,10 +82,12 @@ async def build(did: int) -> dict:
             for a in p.get(side, []):
                 add(a, SIDE[side], p["id"], side)
 
+    said, tones = await react.total(did), {r["id"]: r["mood"] for r in await ddb._all("SELECT id, mood FROM d_chat WHERE dialog_id=? AND mood<>''", (did,))}
     for r in rows:
         what = roles.get(r["id"], set())
         graph.append({"@id": iri("message", r["id"]), "@type": "Statement", "content": r["text"], "role": next(iter(what)) if len(what) == 1 else "Belief",
                       "madeBy": {"Participant": people[r["nick"]]}, "roleClassifiedBy": ai, "project": iri("project"),
                       **({"inResponseTo": iri("message", r["rid"])} if r["rid"] in seen else {}),
-                      **({"quote": r["quote"]} if r["quote"] and r["rid"] in seen else {}), **({"firstAnswer": True} if r["first"] else {})})
+                      **({"quote": r["quote"]} if r["quote"] and r["rid"] in seen else {}), **({"firstAnswer": True} if r["first"] else {}),
+                      **({"tone": react.TONES[tones[r["id"]]]} if tones.get(r["id"]) in react.TONES else {}), **({"reactions": {react.KINDS[k]: n for k, n in said[r["id"]].items() if k in react.KINDS}} if r["id"] in said else {})})
     return {"@context": CONTEXT, "generator": "Noosphere", "schemaVersion": SCHEMA, "@graph": graph + thoughts}

@@ -362,6 +362,31 @@ async def scenario(r: Run) -> None:
         await r.st.chat.show(r.st.did, mid)
         await r.st.settle(seen)
         s.ok(text in json.dumps(await r.view(A), ensure_ascii=False), "вернули, и оно снова видно")
+    # --- смайлики ---
+    async with r.step(J, "Пишет с интонацией «шучу»: Депутатов вообще всех надо на картошку отправить", "Смайлики") as s:
+        mid = await talk("joke", J, "Депутатов вообще всех надо на картошку отправить", mood="joke")
+        s.row["got"] = await r.st.places(mid)
+        s.ok(not s.row["got"], "шутка на карту не попала")
+        s.ok((await r.view(B))["states"][str(mid)].get("mood") == "joke", "интонацию видят все")
+    async with r.step(E, "Ставит «согласен» на первое сообщение Анны, потом убирает", "Смайлики") as s:
+        e = s.need(await r.one(ids["a"], "argument", "for"), "У Анны нет довода на карте")
+        people = lambda m: walk(m["map"]).get(e["id"], {}).get("people")
+        n = people(await r.view(A))
+        x = await api(E, "/chat/react", {"id": ids["a"], "kind": "yes"})
+        if "pick" in x:
+            o = s.need(next((o for o in x["pick"] if o["el"] == e["id"]), None), "Под этим доводом он уже стоит")
+            s.need(o["sure"], "Довод против его позиции, это другой шаг")
+            await api(E, "/chat/react", {"id": ids["a"], "kind": "yes", "el": e["id"]})
+        s.ok(people(await r.view(A)) == n + 1, "под доводом на одного больше")
+        s.ok((await r.view(A))["states"][str(ids["a"])].get("re") == {"yes": 1}, "Анна видит число")
+        s.ok("re" not in (await r.view(J))["states"][str(ids["a"])], "кто сам не отметил и не ответил, числа не видит")
+        await api(E, "/chat/react", {"id": ids["a"], "kind": ""})
+        s.ok(people(await r.view(A)) == n, "убрал — и подписи нет")
+    async with r.step(G, "Ставит «не согласен» на сообщение Анны", "Смайлики") as s:
+        n = len(walk((await r.view(A))["map"]))
+        await api(G, "/chat/react", {"id": ids["a"], "kind": "no"})
+        s.ok(await r.card(G, "whynot", ids["a"]), "бот лично спросил почему")
+        s.ok(len(walk((await r.view(A))["map"])) == n, "сам смайлик доводом не стал")
     async with r.step(A, "Отчёт, выгрузка и выгрузка для других платформ", "Защита") as s:
         from . import interop, report
         d = await r.st.ddb.get_dialog(r.st.did)
@@ -381,7 +406,7 @@ async def play(budget: float = trial.BUDGET) -> dict:
         return await st.result("Прогон 2: кнопки", r.rows, STEPS, r.stop)
 
 
-STEPS = 33
+STEPS = 36
 
 
 if __name__ == "__main__":

@@ -58,7 +58,7 @@ async def build(did: int, pid: str, note: str = "") -> str:
     html = (STATIC / "dialog.html").read_text(encoding="utf-8")
     html = html.replace("Обсуждение завершено. Чат и карта открыты для чтения.", " ".join(["Это снимок, только для просмотра.", note]).strip())
     html = re.sub(r'<script src="https://telegram[^>]*></script>\n?', "", html)
-    html = re.sub(r'<link rel="stylesheet"[^>]*>', lambda _: "<style>" + (STATIC / "dialog.css").read_text(encoding="utf-8") + "</style>", html)
+    html = re.sub(r'<link rel="stylesheet"[^>]*>', lambda m: "<style>" + (STATIC / re.search(r"/static/([\w.]+)", m[0])[1]).read_text(encoding="utf-8") + "</style>", html)
 
     def script(m):
         js = (STATIC / m[1]).read_text(encoding="utf-8")
@@ -67,6 +67,8 @@ async def build(did: int, pid: str, note: str = "") -> str:
                 if js.count(a) != 1:
                     raise RuntimeError(f"страница изменилась, снимок не собрать: {a}")
                 js = js.replace(a, b)
+        if m[1] == "chat.js":
+            js = js.replace('LIVE = "/static/emoji/"', 'LIVE = ""')
         return "<script>" + _inline(js) + "</script>"
     html = re.sub(r'<script src="/static/([\w.]+)\?v=\d+"></script>', script, html)
     blob = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")

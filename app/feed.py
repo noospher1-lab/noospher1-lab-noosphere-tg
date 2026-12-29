@@ -10,8 +10,9 @@
 Изменения (v — последняя увиденная версия, d=1), "delta": true:
   msgs    новые сообщения
   again   прежние, которые вернули после скрытия, и ответы на них: их слова у телефона уже стёрты
-  states  {номер: {s, els}} — только изменившиеся
-  mine    {номер: {ask, off, gave, swap}} — всё личное целиком, оно маленькое
+  states  {номер: {s, els, mood}} — только изменившиеся; mood — интонация автора
+  mine    {номер: {ask, off, gave, swap, re, my}} — всё личное целиком, оно маленькое. re — сколько каких смайликов:
+          число видит только тот, кто сам отметил это сообщение, ответил на него или написал его
   map     {people, moved, order: {positions, proposals, questions}, set: {id: мысль}}; чего нет в order — убрано
   cards   личные карточки целиком
 m=1 в запросе — у читателя карта со сведениями о смене позиций; права изменились — придёт вся карта.
@@ -20,7 +21,7 @@ m=1 в запросе — у читателя карта со сведениям
 import asyncio
 import json
 
-from . import cards, change, dialog_db as ddb
+from . import cards, change, dialog_db as ddb, react
 
 GROUPS = ("positions", "proposals", "questions")
 _snaps: dict[int, "Snap"] = {}
@@ -57,6 +58,8 @@ class Snap:
     swaps: dict                  # pid -> {сообщение: [что он исправил или сказал точнее]}
     gave: dict                   # pid -> {сообщение: доводы, которые он больше не защищает}
     cards: dict                  # pid -> строки карточек
+    re: dict                     # pid -> {сообщение: {re, my}}
+    re_all: dict                 # то же для всех: обсуждение завершено
     board: dict
 
     def open_moves(self, pid: str) -> bool:
@@ -80,6 +83,9 @@ class Snap:
         for mid, o in self.swaps.get(pid, {}).items():
             if mid in self.states and self.states[mid][0]["s"] != "hidden":
                 out.setdefault(mid, {})["swap"] = o
+        for mid, o in {**self.re_all, **self.re.get(pid, {})}.items():
+            if mid in self.states and self.states[mid][0]["s"] != "hidden":
+                out.setdefault(mid, {}).update(o)
         return out
 
     def states_for(self, pid: str, ids) -> dict:
@@ -168,8 +174,8 @@ async def _build(did: int, old: Snap | None) -> Snap:
         els.setdefault(l["msg_id"], []).append(l["el_id"])
     was = old.states if old else {}
     s.states = {}
-    for r in await ddb._all("SELECT id, state FROM d_chat WHERE dialog_id=? ORDER BY id", (did,)):
-        now, o = {"s": r["state"], "els": els.get(r["id"], [])}, was.get(r["id"])
+    for r in await ddb._all("SELECT id, state, mood FROM d_chat WHERE dialog_id=? ORDER BY id", (did,)):
+        now, o = {"s": r["state"], "els": els.get(r["id"], []), **({"mood": r["mood"]} if r["mood"] and r["state"] != "hidden" else {})}, was.get(r["id"])
         s.states[r["id"]] = o if o and o[0] == now else (now, s.ver)
     s.rows = [r for r in s.rows if r["id"] in s.states]
     s.back = dict(old.back) if old else {}
@@ -196,6 +202,7 @@ async def _build(did: int, old: Snap | None) -> Snap:
         if l["msg_id"] in known:
             s.gave.setdefault(l["pid"], {}).setdefault(l["msg_id"], []).append({"id": l["id"], "text": l["text"]})
     s.swaps = await change.marks(did)
+    s.re, s.re_all = await react.seen(did, s.rows, s.d["status"] == "closed")
     s.cards = {}
     for r in await ddb._all("SELECT * FROM d_chat_cards WHERE dialog_id=? AND status IN ('new','later') ORDER BY id", (did,)):
         s.cards.setdefault(r["pid"], []).append(r)

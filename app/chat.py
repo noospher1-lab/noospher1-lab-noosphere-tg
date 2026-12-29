@@ -26,7 +26,7 @@ import time
 import numpy as np
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 
-from . import alarm, cards, change, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, mine, stance
+from . import alarm, cards, change, config, dialog, dialog_db as ddb, embed, facil, feed, guard, journal, mine, react, stance
 
 log = logging.getLogger("noo.chat")
 router = APIRouter()
@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS d_chat (
     keep       INTEGER NOT NULL DEFAULT 0,        -- автор ответил, что позицию не менял
     key        TEXT NOT NULL DEFAULT '',          -- метка с телефона: повторная отправка не создаёт второго сообщения
     about_el   INTEGER,                           -- ответ на карточку: на какой именно довод
+    mood       TEXT NOT NULL DEFAULT '',          -- интонация, которую выбрал автор (react.py)
     hour       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS d_chat_d ON d_chat (dialog_id, id);
@@ -113,6 +114,7 @@ async def init():
     await c.commit()
     await stance.init()
     await cards.init()
+    await react.init()
     await change.init()
     await journal.init()
     await guard.init()
@@ -184,8 +186,21 @@ async def build_map(did: int) -> dict:
         else:
             who.setdefault(l["el_id"], set()).add(l["pid"])
         msgs.setdefault(l["el_id"], []).append(l["msg_id"])
-    for a in await ddb._all("SELECT el_id, pid FROM d_chat_agree WHERE dialog_id=?", (did,)):
-        who.setdefault(a["el_id"], set()).add(a["pid"])       # согласились по карточке
+
+    def moved(a) -> bool:
+        """Подписался под доводом, а потом сменил сторону. Подписи до этой версии не трогаем: порядок не записан."""
+        e = by_id.get(a["el_id"])
+        if not e or e["side"] not in ("for", "against") or a["after"] is None:
+            return False
+        return (st["now"].get(a["pid"]) == e["parent_id"]) == (e["side"] == "against") and any(
+            s["pid"] == a["pid"] and s["id"] > a["after"] and s["from_el" if e["side"] == "for" else "to_el"] == e["parent_id"] for s in st["shifts"])
+
+    for a in await ddb._all("SELECT el_id, pid, after FROM d_chat_agree WHERE dialog_id=?", (did,)):       # согласились по карточке или смайликом
+        if moved(a):
+            to = st["now"].get(a["pid"])
+            gave.setdefault(a["el_id"], {}).setdefault(a["pid"], (to, any(s["pid"] == a["pid"] and s["to_el"] == to and s["convinced"] for s in st["shifts"])))
+        else:
+            who.setdefault(a["el_id"], set()).add(a["pid"])
     for eid, x in gave.items():       # сказал то же самое ещё раз, уже после
         for pid in who.get(eid, ()):
             x.pop(pid, None)
@@ -356,9 +371,9 @@ async def _limit(did: int, pid: str):
 
 
 async def post(did: int, pid: str, text: str, parent: int | None = None, via_ai: bool = False, quote: str = "",
-               about: int | None = None, key: str = "", state: str = "pending") -> int:
-    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, key, hour, state) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                         (did, pid, parent, quote, text, int(via_ai), about, key, int(time.time()) // 3600, state))
+               about: int | None = None, key: str = "", state: str = "pending", mood: str = "") -> int:
+    mid = await ddb._run("INSERT INTO d_chat (dialog_id, pid, parent_id, quote, text, via_ai, about_el, key, hour, state, mood) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                         (did, pid, parent, quote, text, int(via_ai), about, key, int(time.time()) // 3600, state, mood))
     if state == "pending":
         bump(did)
         kick(did)
@@ -429,6 +444,7 @@ async def _publish(d: dict, p: dict, b: dict, text: str, parent, key: str) -> di
         quote = find_quote(to["text"], quote) if to and to["state"] != "hidden" else None
         if not quote:
             raise HTTPException(400, "Этих слов нет в исходном сообщении. Выделите кусок ещё раз.")
+    mood = b.get("mood") if isinstance(b.get("mood"), str) and b.get("mood") in react.TONES else ""
     card = await cards.one(dialog_id, p["pid"], b.get("card")) if parent is not None else None
     await _limit(dialog_id, p["pid"])
     held = await _held(dialog_id, p["pid"], text, b.get("force") is True)
@@ -442,7 +458,7 @@ async def _publish(d: dict, p: dict, b: dict, text: str, parent, key: str) -> di
         about = card["target"]
     elif card:
         await cards.close(card["id"], "answered")
-    mid = await post(dialog_id, p["pid"], text, parent, quote=quote, about=about, key=key)
+    mid = await post(dialog_id, p["pid"], text, parent, quote=quote, about=about, key=key, mood=mood)
     await journal.checked(dialog_id, p["pid"], mid)
     return {"id": mid}
 
@@ -659,6 +675,53 @@ async def keep(dialog_id: int, request: Request, x_pass: str | None = Header(Non
     return {"ok": True}
 
 
+@router.post("/api/d/{dialog_id}/chat/react")
+async def react_(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """Смайлик на чужое сообщение: kind, пусто — убрать. Для «согласен» ещё el (с чем), to или drop (что это меняет)."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b, pid = await dialog._body(request), p["pid"]
+    kind, mid, el, to = b.get("kind"), b.get("id"), b.get("el"), b.get("to")
+    if not isinstance(kind, str) or kind and kind not in react.KINDS or not (el is None or el == "all" or type(el) is int) or not (to is None or type(to) is int):
+        raise HTTPException(400, "Такого смайлика нет.")
+    m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=?", (mid, dialog_id)) if type(mid) is int else None
+    if not m or m["state"] == "hidden" or not await _answered(dialog_id, pid):
+        raise HTTPException(404, "Сообщение не найдено.")
+    if m["pid"] == pid:
+        raise HTTPException(400, "На своё сообщение можно поставить интонацию.")
+    if react.often(pid, react.PER_MINUTE, 60):
+        raise HTTPException(429, "Слишком часто. Подождите минуту.")
+    async with _sending.setdefault((pid, "react"), asyncio.Lock()):       # двойное нажатие
+        try:
+            out = await react.put(dialog_id, pid, m, kind, el, to, b.get("drop") is True, b.get("sure") is True) if kind else await react.undo(dialog_id, mid, pid) or {}
+        except ValueError:
+            raise HTTPException(409, "Карта только что изменилась. Попробуйте ещё раз.")
+    if "pick" in out:
+        return out
+    bump(dialog_id)
+    return {"ok": True}
+
+
+@router.post("/api/d/{dialog_id}/chat/tone")
+async def tone(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
+    """Интонация к своему сообщению, пусто — убрать."""
+    d, p = await _enter(dialog_id, x_pass)
+    dialog._writable(d)
+    b = await dialog._body(request)
+    mood, mid = b.get("mood"), b.get("id")
+    if not isinstance(mood, str) or mood and mood not in react.TONES:
+        raise HTTPException(400, "Такой интонации нет.")
+    m = await ddb._one("SELECT * FROM d_chat WHERE id=? AND dialog_id=? AND pid=? AND state<>'hidden'", (mid, dialog_id, p["pid"])) if type(mid) is int else None
+    if not m:
+        raise HTTPException(404, "Интонацию можно поставить только к своему сообщению.")
+    if mood != m["mood"]:
+        if {mood, m["mood"]} & set(react.NOT_LITERAL) and react.often("tone" + p["pid"], react.RETONE_PER_HOUR, 3600):      # каждая такая правка — ещё один вызов ИИ
+            raise HTTPException(429, "Слишком часто. Попробуйте позже.")
+        await react.tone(dialog_id, p["pid"], m, mood)
+        bump(dialog_id)
+    return {"ok": True}
+
+
 @router.post("/api/d/{dialog_id}/chat/flag")
 async def flag(dialog_id: int, request: Request, x_pass: str | None = Header(None)):
     """«Пожаловаться». Адрес или контакт бот перепроверит сразу и, если это так, скроет. Остальное решает организатор."""
@@ -772,7 +835,7 @@ async def show(did: int, mid: int) -> bool:
 
 
 async def export(did: int) -> dict:
-    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.quote, m.text, m.via_ai, " + FIRST + " AS first, m.state FROM d_chat m "
+    return {"messages": await ddb._all("SELECT m.id, p.nick, m.parent_id, m.quote, m.text, m.mood, m.via_ai, " + FIRST + " AS first, m.state FROM d_chat m "
                                        "JOIN d_participants p ON p.dialog_id=m.dialog_id AND p.pid=m.pid "
                                        "WHERE m.dialog_id=? ORDER BY m.id", (did,)),
             "shifts": await ddb._all("SELECT p.nick, s.msg_id, s.from_el, s.to_el, s.status, s.reason, s.public, s.convinced, s.hour "
@@ -783,6 +846,7 @@ async def export(did: int) -> dict:
                                     "WHERE c.dialog_id=? ORDER BY c.id", (did,)),
             "drops": await ddb._all("SELECT p.nick, x.el_id, x.by_el, x.hour FROM d_chat_drop x JOIN d_participants p "
                                     "ON p.dialog_id=x.dialog_id AND p.pid=x.pid WHERE x.dialog_id=?", (did,)),
+            "reactions": await react.total(did),            # только числа: кто что поставил, не выгружаем
             "map": await build_map(did), "journal": await journal.export(did)}
 
 
@@ -962,7 +1026,7 @@ async def _place(did: int, new: list[dict], again: bool = False, dry: str = ""):
             after = {}
         own = [r["id"] for r in await ddb._all("SELECT DISTINCT e.id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id JOIN d_chat_els e ON e.id=l.el_id WHERE c.dialog_id=? "
                                                "AND c.pid=? AND c.id<? AND e.type<>'position' AND e.active=1 ORDER BY e.id", (did, m["pid"], m["id"])) if r["id"] in els]
-        items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, **after, "text": m["text"],
+        items.append({"id": m["id"], "who": who(m["pid"]), "reply_to": reply, **after, "text": m["text"], **({"tone": react.TONES[m["mood"]]} if m["mood"] in react.TONES else {}),
                       "position_now": st["el_id"] if st else None, "mine": own, "brought": await cards.seen(did, m["pid"]), **({"position_unchanged": True} if m["keep"] else {})})
     must = {i for m in items for i in (m["reply_to"] or {}).get("elements", []) + m.get("after", {}).get("elements", []) + [(m["reply_to"] or {}).get("about")] if i}
     must |= {r["el_id"] for m in new for r in await ddb._all("SELECT DISTINCT l.el_id FROM d_chat_links l JOIN d_chat c ON c.id=l.msg_id "
@@ -1115,12 +1179,15 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
         await change.merged(did, a["id"], b["id"])
         await stance.merged(did, a["id"], b["id"])
         await cards.merged(did, a["id"], b["id"])
+        await react.merged(did, a["id"], b["id"])
         picks = {k: [b["id"] if x == a["id"] else x for x in xs] for k, xs in picks.items()}
         asks = {k: b["id"] if x == a["id"] else x for k, x in asks.items()}
         for e in els.values():
             if e["parent_id"] == a["id"]:
                 e["parent_id"] = b["id"]
         els.pop(a["id"])
+    for m in [] if again else new:
+        await react.placed(did, m["id"])
     for m in done:
         await cards.replied(did, m)
         if m["id"] not in await stance.asks(did, m["pid"]):      # сначала пусть ответит, не передумал ли
@@ -1130,4 +1197,5 @@ async def _apply(did: int, els: dict, new: list[dict], data: dict, again: bool =
 async def stop():
     for t in _tasks.values():
         t.cancel()
+    await react.stop()
     feed.reset(); _inside.clear(); _locks.clear(); _stuck.clear(); _sending.clear(); _tasks.clear(); _wake.clear(); _ver.clear(); _recent.clear()

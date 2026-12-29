@@ -12,6 +12,16 @@ const Talk = (() => {
   const whom = n => `${n} ${plural(n, "человека", "человек", "человек")}`;            // переубедил кого
   const num = (n, a, b, c) => `${n} ${plural(n, a, b, c)}`;
   const ids = () => [...T.msgs.keys()];
+  // Смайлики Ноосферы: те же слова, что в app/react.py
+  const REACT = { yes: "согласен", no: "не согласен", got: "понял вас", half: "отчасти согласен", star: "сильный довод", target: "в точку", bulb: "дошло", think: "надо подумать", doubt: "сомневаюсь", search: "чем докажете", puzzled: "не понял", heart: "от души", laugh: "смешно", wow: "удивлён", sad: "грустно" };
+  const TONE = { joke: "шучу", irony: "с иронией", wink: "с намёком", smile: "по-доброму", calm: "спокойно", cool: "уверен", doubt: "сомневаюсь", think: "думаю вслух", bang: "это важно", bolt: "резко", angry: "злюсь", sad: "грустно", cry: "больно", oops: "неловко", delight: "в восторге", wow: "удивлён", heart: "от души", meh: "всё равно" };
+  const LIVE = "/static/emoji/";       // в снимке обсуждения пусто: он наружу не ходит
+  /** Смайлик. live — живой: пока он грузится или если движение отключено, стоит неподвижный. */
+  function em(k, live) {
+    const i = el("i", { class: "em em-" + k, "aria-hidden": "true" });
+    if (live && !calm() && LIVE) { const g = new Image(); g.alt = ""; g.onload = () => { i.classList.add("live"); i.append(g); }; g.src = LIVE + k + ".webp"; }
+    return i;
+  }
   const hue = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
 
   // --- вход и обновления ----------------------------------------------------------
@@ -140,7 +150,7 @@ const Talk = (() => {
   /** Пришли только изменения: наложить их на то, что уже есть. Личное приходит целиком. */
   function merge(r) {
     const states = {}, known = new Map();
-    for (const [id, st] of Object.entries(T.states)) states[id] = { s: st.s, els: st.els };
+    for (const [id, st] of Object.entries(T.states)) states[id] = { s: st.s, els: st.els, ...(st.mood ? { mood: st.mood } : {}) };
     Object.assign(states, r.states);
     for (const [id, mine] of Object.entries(r.mine)) if (states[id]) states[id] = Object.assign({}, states[id], mine);
     const map = { people: r.map.people, moved: r.map.moved };
@@ -218,7 +228,7 @@ const Talk = (() => {
     takeMap(r);
     for (const id of T.msgs.keys()) {
       const a = was[id], b = r.states[id];
-      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b) || offKey(a) !== offKey(b)) refresh(id);
+      if (!a || !b || a.s !== b.s || a.els.join() !== b.els.join() || askKey(a) !== askKey(b) || offKey(a) !== offKey(b) || moodKey(a) !== moodKey(b)) refresh(id);
       else if (b.els.length || b.s === "pending" && wasStuck !== T.stuck) foot(id);      // формулировка на карте могла смениться
     }
     if (hadCard && hadCard !== (inline() || {}).at && T.msgs.has(hadCard)) foot(hadCard);
@@ -253,7 +263,7 @@ const Talk = (() => {
     T.out = T.out.filter(o => !here.has(o.key));       // дошло: теперь оно в чате
     keepOut();
     $("talkOut").replaceChildren(...T.out.map(o => el("div", { class: "tmsg me out" },
-      el("div", { class: "bub" }, o.to ? el("div", { class: "quote" }, el("b", null, o.to.nick), el("span", null, o.quote || o.to.text)) : null, el("div", { class: "txt" }, o.text)),
+      el("div", { class: "bub" }, o.to ? el("div", { class: "quote" }, el("b", null, o.to.nick), el("span", null, o.quote || o.to.text)) : null, el("div", { class: "txt" }, o.text), o.mood ? el("span", { class: "tone" }, em(o.mood), TONE[o.mood]) : null),
       o.st === "sending" ? el("div", { class: "sendst" }, "Отправляется…") : o.st === "sent" ? el("div", { class: "sendst" }, "Отправлено") :
         el("div", { class: "sendst bad" }, el("span", null, "Не отправлено" + (o.why ? ". " + o.why : "")),
           el("button", { type: "button", onclick: () => push(o, false) }, "Отправить ещё раз"),
@@ -261,19 +271,20 @@ const Talk = (() => {
     empty();
   }
 
-  function keepOut() { Out.save("chat", T.out.filter(o => o.st !== "sent").map(o => ({ key: o.key, text: o.text, to: o.to, quote: o.quote, card: o.card, why: o.why }))); }
+  function keepOut() { Out.save("chat", T.out.filter(o => o.st !== "sent").map(o => ({ key: o.key, text: o.text, to: o.to, quote: o.quote, card: o.card, why: o.why, mood: o.mood }))); }
 
   async function push(o, force) {
     if (T.sending) return;
     T.sending = true; $("talkSend").disabled = true; $("talkHold").hidden = true;
     o.st = "sending"; o.why = ""; drawOut(); toEnd();
     try {
-      const r = await api("/chat", { method: "POST", wait: 45000, body: { text: o.text, key: o.key, parent_id: o.to ? o.to.id : null, quote: o.quote || null, card: o.card || null, force: !!force } });
+      const r = await api("/chat", { method: "POST", wait: 45000, body: { text: o.text, key: o.key, parent_id: o.to ? o.to.id : null, quote: o.quote || null, card: o.card || null, mood: o.mood || "", force: !!force } });
       if (r.held) {       // вернуть текст в поле, чтобы человек поправил
         T.out = T.out.filter(x => x !== o); drawOut();
         const input = $("talkInput"), typed = input.value.trim();
         input.value = typed ? o.text + "\n" + typed : o.text; input.dispatchEvent(new Event("input"));
         if (o.to) setReply(o.to, o.quote, o.card);
+        if (o.mood) setMood(o.mood);
         T.sending = false;
         hold(r.held, "talkHold", "talkInput", send); return;
       }
@@ -324,11 +335,15 @@ const Talk = (() => {
   }
   const kindWord = e => (e.side ? (e.chip === "pr" && { for: "За предложение", against: "Против предложения" }[e.side] || KIND[e.side]) : e.chip === "q" ? "Вопрос" : e.chip === "pr" ? "Предложение" : "Позиция") + ": ";
   const offKey = st => ((st && st.off) || []).map(o => o.id).join() + "/" + ((st && st.gave) || []).map(o => o.id).join() + "/" + ((st && st.swap) || []).map(o => o.id).join();
+  const moodKey = st => st ? [st.mood, st.my, JSON.stringify(st.re || 0)].join() : "";
   const askKey = st => st && st.ask ? st.ask.id + st.ask.stage : "";
 
   function fillFoot(f, m, st) {
     f.replaceChildren();
     if (!st || st.s === "hidden") return;
+    if (st.mood) f.append(el("span", { class: "tone", title: "Интонацию выбрал автор" }, em(st.mood), TONE[st.mood]));
+    if (st.re) f.append(el("div", { class: "reacts" }, Object.entries(st.re).sort((a, b) => b[1] - a[1]).map(([k, n]) =>
+      el("button", { type: "button", class: "react" + (st.my === k ? " my" : ""), disabled: m.mine || T.closed, "aria-pressed": String(st.my === k), "aria-label": `${REACT[k]}: ${n}`, onclick: () => react(m, k) }, em(k), el("span", null, REACT[k]), el("b", null, n)))));
     const left = (st.gave || []).map(o => o.id), on = st.els.filter(id => T.els.has(id) && !left.includes(id));
     for (const id of on) {
       const e = T.els.get(id);
@@ -362,9 +377,13 @@ const Talk = (() => {
     const item = (text, f, cls) => el("button", { type: "button", role: "menuitem", class: cls || null, onclick: () => { closeMenu(); f(); } }, text);
     const fix = m.mine && st.s === "linked" && !T.closed;
     const box = $("ctxBox");
+    const quick = (k, name) => el("button", { type: "button", role: "menuitemcheckbox", "aria-checked": String(st.my === k), onclick: () => { closeMenu(); react(m, k); } }, em(k, true), el("span", null, name));
     box.replaceChildren(...[
+      T.closed || m.mine ? null : el("div", { class: "quick" }, quick("yes", "Согласен"), quick("no", "Не согласен"), quick("got", "Понял"),
+        st.my && !["yes", "no", "got"].includes(st.my) ? quick(st.my, cap(REACT[st.my])) : el("button", { type: "button", role: "menuitem", onclick: () => { closeMenu(); openReact(m); } }, el("i", { class: "em plus3" }, el("u", null, "•••")), el("span", null, "Ещё"))),
       T.closed ? null : item("Ответить", () => setReply(m)),
       item("Скопировать", async () => { try { await navigator.clipboard.writeText(m.text); toast("Скопировано"); } catch (e) { toast("Не получилось скопировать. Зажмите текст и выделите его."); } }),
+      m.mine && !T.closed ? item(st.mood ? "Интонация: " + TONE[st.mood] : "Добавить интонацию", () => openTone(m)) : null,
       fix && on.length ? item("Изменить", () => openChange(m, on)) : null,
       item(m.mine ? "Убрать адрес или контакт" : "Пожаловаться", () => openReport(m), m.mine ? null : "danger"),
       el("span", { class: "num" }, `Сообщение №${m.id}`)].filter(Boolean));
@@ -382,6 +401,78 @@ const Talk = (() => {
     $("ctx").hidden = true; list().querySelectorAll(".held").forEach(n => n.classList.remove("held"));
     if (tg && S.screen === "talk") tg.BackButton.hide();
     return true;
+  }
+
+  // --- смайлики: интонация к своей мысли, ответ на чужую ----------------------------------
+
+  const cap = s => s[0].toUpperCase() + s.slice(1);
+  const grid = (names, now, pick) => el("div", { class: "emgrid" }, Object.entries(names).map(([k, name]) =>
+    el("button", { type: "button", "aria-pressed": String(k === now), onclick: e => pick(k === now ? "" : k, e.currentTarget) }, em(k, true), el("span", null, name))));
+
+  function openReact(m) {
+    T.ch = { m, on: [], steps: [] };
+    show("change");
+    step(() => sheet("Ответить смайликом", grid(REACT, (T.states[m.id] || {}).my, k => { show("talk"); react(m, k || (T.states[m.id] || {}).my); }),
+      el("p", { class: "hint" }, "Кто что поставил, никому не видно. Число видят те, кто сам ответил на это сообщение или отметил его.")));
+  }
+
+  /** Поставить, а если такой уже стоит — убрать. */
+  async function react(m, kind, more) {
+    const st = T.states[m.id] || {}, off = !more && st.my === kind;
+    try {
+      const r = await api("/chat/react", { method: "POST", body: Object.assign({ id: m.id, kind: off ? "" : kind }, more) });
+      if (r.pick) { pickThoughts(m, r.pick); return; }
+      haptic("success");
+      if (S.screen === "change") show("talk");
+      if (!off && kind === "yes" && st.s === "pending") toast("Отмечено. ИИ разберёт сообщение, и ваш голос встанет на карту", 3500);
+    } catch (e) { toast(e.message, 5000); }
+  }
+
+  /** «Согласен», а мыслей в сообщении несколько или согласие спорит с позицией человека: решает он сам. */
+  function pickThoughts(m, xs) {
+    T.ch = { m, on: [], steps: [] };
+    show("change");
+    const easy = xs.filter(x => x.sure), one = xs.length === 1;
+    const what = x => x.type === "position" ? (x.now ? `Это другая позиция. Сейчас ваша: «${T.names.has(x.now_id) ? short(x.now_id) : cut(x.now, 40)}»` : "Позиция") : x.type === "question" ? "Вопрос, который волнует и вас" : x.type === "proposal" ? "Предложение" :
+      x.side === "for" || x.side === "against" ? `Довод ${x.side === "for" ? "за" : "против"} «${short((T.els.get(x.el) || {}).up)}»` : kindWord({ side: x.side }).replace(/: $/, "");
+    const next = x => x.type === "position" && !x.now ? react(m, "yes", { el: x.el, sure: true }) : x.sure ? react(m, "yes", { el: x.el }) : step(() => changes(m, x));
+    if (one && !xs[0].sure && (xs[0].type !== "position" || xs[0].now)) { step(() => changes(m, xs[0])); return; }
+    step(() => sheet("С чем вы согласны?",
+      easy.length > 1 ? choice(easy.length === xs.length ? "Со всем" : `Со всеми доводами: ${easy.length}`, easy.length === xs.length ? null : "Ваша позиция останется прежней", () => react(m, "yes", { el: "all" })) : null,
+      xs.map(x => choice(x.text, what(x), () => next(x))),
+      el("button", { class: "link small", type: "button", onclick: () => react(m, "yes", { el: 0 }) }, "Просто отметить, без карты")));
+  }
+
+  function changes(m, x) {
+    const go = more => react(m, "yes", Object.assign({ el: x.el, sure: true }, more));
+    if (x.type === "position") {
+      sheet("Вы передумали?", el("p", { class: "chq" }, el("span", { class: "meta" }, "Сейчас"), x.now, el("span", { class: "meta" }, "Будет"), x.text),
+        choice("Да, теперь я здесь", "Вернуть можно: уберите смайлик", () => go()),
+        choice("Нет, позиция прежняя", "Останется только смайлик", () => react(m, "yes", { el: 0 })));
+      return;
+    }
+    sheet(x.lost ? "Согласны. Вы определились?" : "Согласны. Что это меняет?", el("p", { class: "chq" }, x.text),
+      x.moves.map(p => choice(`Теперь я здесь: «${T.names.has(p.id) ? short(p.id) : cut(p.text, 40)}»`, null, () => go({ to: p.id }))),
+      x.mine ? choice("Свой довод снимаю", `«${x.mine.text}». Позиция прежняя`, () => go({ drop: true })) : null,
+      choice(x.mine ? "Замечание верное, но мой довод в силе" : "Согласен только с этим", "Позиция прежняя", () => go()));
+  }
+
+  function openTone(m) {
+    T.ch = { m, on: [], steps: [] };
+    show("change");
+    const now = m ? (T.states[m.id] || {}).mood : T.mood;
+    step(() => sheet("С какой интонацией?", grid(TONE, now, async (k, b) => {
+      if (!m) { setMood(k || null); show("talk"); $("talkInput").focus(); return; }
+      b.disabled = true;
+      try { await api("/chat/tone", { method: "POST", body: { id: m.id, mood: k } }); haptic("success"); show("talk"); if (["joke", "irony"].some(x => x === k || x === now)) toast("ИИ перечитает сообщение с этой интонацией", 4000); }
+      catch (e) { b.disabled = false; toast(e.message, 5000); }
+    }), el("p", { class: "hint" }, "Интонацию видят все, и ИИ тоже: «шучу» он не примет за довод. Нажмите ещё раз, чтобы убрать.")));
+  }
+
+  function setMood(k) {
+    T.mood = k;
+    $("talkTone").hidden = !k; $("talkMood").classList.toggle("on", !!k);
+    if (k) $("talkToneName").replaceChildren(em(k, true), "Интонация: " + TONE[k]);
   }
 
   // --- «Изменить»: почему мысль больше не такая, говорит сам человек -----------------------
@@ -671,6 +762,16 @@ const Talk = (() => {
         el("p", { class: "only" }, "Это видите только вы. Пока вы не решили, ответ лежит на карте отдельно, в «Ответах на прежние слова».")]);
       return box;
     }
+    if (c.kind === "whynot" || c.kind === "which") {
+      const which = c.kind === "which", half = (T.states[c.msg.id] || {}).my === "half";
+      box.append(...[el("b", null, which ? "Вы согласились. С чем именно?" : half ? "Вы согласны отчасти. С чем нет?" : "Вы не согласны. Почему?"),
+        S.screen === "mine" ? el("button", { class: "quote", type: "button", onclick: () => goTo(c.msg.id) }, el("b", null, c.msg.nick), el("span", null, c.msg.text)) : null,
+        el("div", { class: "acts two" },
+          which ? btn("primary", "Выбрать", () => react(T.msgs.get(c.msg.id) || c.msg, "yes", {})) : btn("primary", "Ответить", () => { show("talk"); setReply(T.msgs.get(c.msg.id) || c.msg, null, c.id); }),
+          btn("secondary", "Пропустить", () => cardAct({ id: c.id, act: "skip" }, box))),
+        el("p", { class: "only" }, which ? "В сообщении несколько мыслей. Без вас на карту ничего не добавим." : "Это видите только вы. Ответ уйдёт в общий чат и встанет на карту. Можно не отвечать.")].filter(Boolean));
+      return box;
+    }
     const title = { against: c.side ? `Довод за «${cut(c.side, 40)}». Что вы скажете?` : c.yours ? "Здесь вы расходитесь. Что вы ответите?" : `${c.msg.nick} думает иначе. Что вы ответите?`, question: "На это пока никто не ответил. Может быть, вы?", why: c.lost ? "Что вам нужно узнать, чтобы решить?" : "Почему вы так думаете?", reply: `${c.msg.nick} ${T.els.get(c.el)?.type === "q" ? "спрашивает вас" : "отвечает вам"}` }[c.kind];
     box.append(...[el("b", null, title),
       c.yours ? el("div", { class: "yours" }, el("b", null, "Вы"), el("span", null, c.yours)) : null,
@@ -820,8 +921,8 @@ const Talk = (() => {
     const input = $("talkInput"), text = input.value.trim();
     if (!text || T.sending) return;
     const m = T.reply ? T.msgs.get(T.reply) || T.replyTo : null;
-    const o = { key: newKey(), text, to: m ? { id: m.id, nick: m.mine ? "вы" : m.nick, text: m.text.slice(0, 140) } : null, quote: T.quote, card: T.card };
-    T.out.push(o);
+    const o = { key: newKey(), text, to: m ? { id: m.id, nick: m.mine ? "вы" : m.nick, text: m.text.slice(0, 140) } : null, quote: T.quote, card: T.card, mood: T.mood || "" };
+    T.out.push(o); setMood(null);
     input.value = ""; input.dispatchEvent(new Event("input")); setReply(null);
     push(o, force);
   }
@@ -1083,6 +1184,7 @@ const Talk = (() => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(false); }
     });
     $("talkReplyX").onclick = () => setReply(null);
+    $("talkMood").onclick = () => openTone(null); $("talkToneX").onclick = () => setMood(null);
     document.addEventListener("selectionchange", watchSelection);
     $("talkPart").addEventListener("pointerdown", e => { e.preventDefault(); clearTimeout(watchSelection.t); });
     $("talkPart").onclick = replyPart;

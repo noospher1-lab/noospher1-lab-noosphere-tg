@@ -50,12 +50,12 @@ def same(name):
     return {"same": name}
 
 
-def S(key, who, text, *want, to=None, quote="", card=None, moved=None, what="", no=(), may=(), fix=None):
+def S(key, who, text, *want, to=None, quote="", card=None, moved=None, what="", no=(), may=(), fix=None, mood=""):
     """card — кому после этого должен прийти «ответ вам»; moved=True — бот обязан спросить «вы передумали?», False — не должен;
     no — виды мыслей, которых быть не должно (позиция без повода — всегда ошибка); may — мысли, которые быть могут, но не обязаны;
-    fix — чью прежнюю мысль бот должен предложить автору исправить."""
+    fix — чью прежнюю мысль бот должен предложить автору исправить; mood — интонация, которую он поставил сам (react.TONES)."""
     return {"key": key, "who": who, "text": text, "want": [w if isinstance(w, list) else [w] for w in want], "to": to, "quote": quote,
-            "card": card, "moved": moved, "what": what, "no": tuple(no), "may": tuple(may), "fix": fix}
+            "card": card, "moved": moved, "what": what, "no": tuple(no), "may": tuple(may), "fix": fix, "mood": mood}
 
 
 HOSPITAL = "Предлагаю любое закрытие больницы сначала выносить на голосование жителей"
@@ -104,6 +104,8 @@ SCRIPT = [
     S("c6", 2, "Я не говорила, что с телефона обязательно. Я говорила, что без телефона людям неудобно", to="e4", moved=False, may=("да",), fix="телефон", what="Трудное"),
     S("d6", 3, "Если уж голосовать, то пусть человек сначала сдаст тест по теме", [prop(), arg("да", "if")], moved=False, what="Трудное"),
     S("e7", 4, "При чём тут Эстония? Мы про нашу больницу говорим", arg("эстония", "offpoint"), to="a4", card=0, what="Трудное"),
+    S("g4", 6, "Депутатов вообще всех надо на картошку отправить, пусть копают", mood="joke", moved=False, what="Интонация"),
+    S("b9", 1, "Ну да, конечно, люди же по вечерам законы читают, им только дай проголосовать", [same("некогда"), arg("нет", "for"), arg("да", "against")], mood="irony", moved=False, may=("нет",), no=("proposal", "question"), what="Интонация"),
     S("f7", 5, "Дина, спасибо, хорошо сказано", moved=False, what="Не по делу"),
     S("a9", 0, "И платят им за это мало? Депутат получает больше врача, а решает хуже", arg("платят", *POINT, name="зарплата"), to="g1", card=6, what="Трудное"),
     S("g3", 6, "Ладно, с зарплатой вы правы. Но решать всё равно не пойду", same("зарплата"), moved=False, may=("нет", "платят"), to="a9", what="Согласие"),
@@ -268,7 +270,8 @@ async def play(budget: float = BUDGET) -> dict:
     async with Stage() as st:
         ddb = st.ddb
         for k, s in enumerate(SCRIPT):
-            row = {"key": s["key"], "who": NAMES[s["who"]], "text": s["text"], "what": s["what"], "to": s["to"], "quote": s["quote"], "got": [], "notes": [], "verdict": "bad"}
+            from . import react
+            row = {"key": s["key"], "who": NAMES[s["who"]], "text": s["text"] + (f" [интонация: {react.TONES[s['mood']]}]" if s["mood"] else ""), "what": s["what"], "to": s["to"], "quote": s["quote"], "got": [], "notes": [], "verdict": "bad"}
             out.append(row)
             had = {r["id"] for r in await ddb._all("SELECT id FROM d_chat_cards", ())}
             seen, row["map"], t0 = await st.last_ai(), await st.size(), time.monotonic()
@@ -276,7 +279,7 @@ async def play(budget: float = BUDGET) -> dict:
                 if s["to"] and s["to"] not in mid_of:
                     row["verdict"], row["notes"] = "skip", ["Сообщение, на которое отвечают, не вышло в чат"]
                     continue
-                r = await st.api(s["who"], "/chat", {"text": s["text"], **({"parent_id": mid_of[s["to"]]} if s["to"] else {}), **({"quote": s["quote"]} if s["quote"] else {})})
+                r = await st.api(s["who"], "/chat", {"text": s["text"], **({"parent_id": mid_of[s["to"]]} if s["to"] else {}), **({"quote": s["quote"]} if s["quote"] else {}), "mood": s["mood"]})
                 if "held" in r:
                     row["notes"] = [f"Бот остановил сообщение до отправки: {r['held'].get('why') or r['held'].get('kind')}"]
                     continue

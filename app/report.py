@@ -4,7 +4,7 @@ import json
 import time
 from html import escape as h
 
-from . import chat, dialog_db as ddb, guard, journal
+from . import chat, dialog_db as ddb, guard, journal, react
 
 SIDES = {"for": "довод за", "against": "довод против", "about": "к вопросу", "if": "условие", "problem": "проблема", "example": "пример", "false": "возражение: это не так",
          "offpoint": "возражение: не относится к делу", "doubt": "возражение"}
@@ -112,6 +112,17 @@ async def build(d: dict) -> str:
         *(["<h3>Жалобы участников</h3>"] if told else []),
         *[item(name(by_id[r["msg_id"]]["pid"]) + f", №{r['msg_id']}", by_id[r["msg_id"]]["text"], f"Жалоба: {guard.REASONS[r['reason']]}" + (f" — «{r['note']}»" if r["note"] else ""),
                *(["Сообщение скрыто"] if by_id[r["msg_id"]]["state"] == "hidden" else [])) for r in told if r["msg_id"] in by_id])
+
+    moods, reacted = {}, {}
+    for m in msgs:
+        if m["mood"]:
+            moods[m["mood"]] = moods.get(m["mood"], 0) + 1
+    for x in (await react.total(did)).values():
+        for k, n in x.items():
+            reacted[k] = reacted.get(k, 0) + n
+    if moods or reacted:
+        section("react", "Смайлики", _table(["Интонация к своей мысли", "Раз"], [[react.TONES.get(k, k), n] for k, n in sorted(moods.items(), key=lambda x: -x[1])], {1}) if moods else "",
+                _table(["Ответ на чужую", "Раз"], [[react.KINDS.get(k, k), n] for k, n in sorted(reacted.items(), key=lambda x: -x[1])], {1}) if reacted else "")
 
     brought = [c for c in cards if c["kind"] in ("against", "question")]
     why = [c for c in cards if c["kind"] == "why"]
