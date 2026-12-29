@@ -23,9 +23,20 @@ MEAN = [
     ("angry", "😠", "злюсь"), ("sleep", "😴", "скучно"),
 ]
 KINDS = [(k, e) for k, e, _ in MEAN]
-# вид: (начало файлов, тип у Телеграма, начало ссылки, имя набора)
-SETS = {"emoji": ("e", "custom_emoji", "t.me/addemoji/", "noosphere_emoji_by_"),
-        "stickers": ("s", "regular", "t.me/addstickers/", "noosphere_by_")}
+# Нос — наш герой: стикеры, где он вместе со сферой, и смайлики с его лицом
+NOS = [("hug", "🤗", "моё, не отдам"), ("spin", "🌍", "легко"), ("sowhat", "🤷", "ну и чё?"), ("yes", "✅", "за"), ("no", "❌", "против"),
+       ("ask", "❓", "вопрос"), ("laugh", "😂", "ржёт"), ("angry", "😡", "злится"), ("shock", "😱", "в шоке"), ("cute", "🥺", "умиляется"),
+       ("think", "🤔", "думает"), ("idea", "💡", "дошло"), ("turn", "🔄", "передумал"), ("seeds", "👀", "грызёт семечки и смотрит"),
+       ("run", "🏃", "бежит по планете"), ("fall", "🤕", "упал, и ладно"), ("sleep", "😴", "уснул"), ("hi", "👋", "привет"), ("proof", "🔍", "а докажи")]
+NOS_FACE = [("grin", "😁", "рад"), ("sowhat", "😏", "ну и чё?"), ("yes", "✅", "за"), ("no", "❌", "против"), ("ask", "❓", "вопрос"),
+            ("laugh", "😂", "ржёт"), ("angry", "😡", "злится"), ("shock", "😱", "в шоке"), ("cute", "🥺", "умиляется"), ("love", "😍", "влюбился"),
+            ("think", "🤔", "думает"), ("idea", "💡", "дошло"), ("seeds", "👀", "грызёт семечки и смотрит"), ("sad", "😢", "грустит"),
+            ("sleep", "😴", "уснул"), ("hi", "👋", "привет")]
+# вид: (начало файлов, тип у Телеграма, начало ссылки, имя набора, заголовок, что внутри)
+SETS = {"emoji": ("e", "custom_emoji", "t.me/addemoji/", "noosphere_emoji_by_", "Noosphere", MEAN),
+        "stickers": ("s", "regular", "t.me/addstickers/", "noosphere_by_", "Noosphere", MEAN),
+        "nos_emoji": ("ne", "custom_emoji", "t.me/addemoji/", "noosphere_nos_emoji_by_", "Нос · Noosphere", NOS_FACE),
+        "nos_stickers": ("ns", "regular", "t.me/addstickers/", "noosphere_nos_by_", "Нос · Noosphere", NOS)}
 
 
 bare = lambda e: e.replace("\ufe0f", "")
@@ -33,7 +44,8 @@ bare = lambda e: e.replace("\ufe0f", "")
 
 async def create(bot, owner: int, username: str, what: str) -> tuple[str, int]:
     """Возвращает ссылку и сколько добавлено. Заведённый набор не пересоздаёт, а дополняет тем, чего в нём нет."""
-    pre, kind, link, name = SETS[what]
+    pre, kind, link, name, title, what_in = SETS[what]
+    kinds = [(k, e) for k, e, _ in what_in]
     name += username
     file = lambda k: (f"{k}.webm", (DIR / f"{pre}_{k}.webm").read_bytes(), "video/webm")
     item = lambda k, e: {"sticker": f"attach://{k}", "format": "video", "emoji_list": [e]}
@@ -45,11 +57,11 @@ async def create(bot, owner: int, username: str, what: str) -> tuple[str, int]:
         have = None
     n = 0
     if have is None:                # набор заводим с одного, остальные докладываем: обрыв на полпути не страшен
-        k, e = KINDS[0]
-        await bot.upload("createNewStickerSet", {k: file(k)}, user_id=str(owner), name=name, title="Noosphere",
+        k, e = kinds[0]
+        await bot.upload("createNewStickerSet", {k: file(k)}, user_id=str(owner), name=name, title=title,
                          sticker_type=kind, stickers=json.dumps([item(k, e)], ensure_ascii=False))
         have, n = {bare(e)}, 1
-    for k, e in KINDS:
+    for k, e in kinds:
         if bare(e) in have:
             continue
         for left in (3, 2, 1, 0):

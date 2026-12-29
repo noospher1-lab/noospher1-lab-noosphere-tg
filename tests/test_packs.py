@@ -24,14 +24,14 @@ def _bot(have=None, fail=None, slow=False):
 
 
 def test_new_set():
-    for what, kind in (("emoji", b"custom_emoji"), ("stickers", b"regular")):
+    for what, (_, kind, _, _, title, inside) in packs.SETS.items():
         b, seen = _bot(slow=True)
         link, n = asyncio.run(packs.create(b, 7, "NooBot", what))
-        assert n == len(packs.KINDS) and link.endswith("_by_NooBot")
-        assert seen[1][0] == "createNewStickerSet" and kind in seen[1][1]
+        assert n == len(inside) and link.endswith("_by_NooBot")
+        assert seen[1][0] == "createNewStickerSet" and kind.encode() in seen[1][1] and title.encode() in seen[1][1]
         adds = [x for m, x in seen if m == "addStickerToSet"]
         assert len(adds) == n            # один повтор после «подождите» и без первого, он ушёл при создании
-        for k, _ in packs.KINDS[1:]:
+        for k, _, _ in inside[1:]:
             assert any(f"attach://{k}\"".encode() in x and f'name="{k}"'.encode() in x for x in adds), k
 
 
@@ -44,7 +44,11 @@ def test_repeat_adds_only_missing():
 
 
 def test_every_kind_is_different():
-    assert len({packs.bare(e) for _, e in packs.KINDS}) == len({k for k, _ in packs.KINDS}) == len(packs.MEAN) <= 120
+    names = set()
+    for _, _, _, name, _, inside in packs.SETS.values():
+        names.add(name)
+        assert len({packs.bare(e) for _, e, _ in inside}) == len({k for k, _, _ in inside}) == len(inside) <= 120
+    assert len(names) == len(packs.SETS)
 
 
 def test_other_error_is_not_hidden():
@@ -56,7 +60,7 @@ def test_other_error_is_not_hidden():
 
 
 def test_files_fit_telegram():
-    for pre, limit in (("e", 64), ("s", 256)):
-        for k, _ in packs.KINDS:
+    for pre, kind, _, _, _, inside in packs.SETS.values():
+        for k, _, _ in inside:
             f = packs.DIR / f"{pre}_{k}.webm"
-            assert f.read_bytes()[:4] == b"\x1aE\xdf\xa3" and f.stat().st_size <= limit * 1024
+            assert f.read_bytes()[:4] == b"\x1aE\xdf\xa3" and f.stat().st_size <= (256 if kind == "regular" else 64) * 1024, f.name
